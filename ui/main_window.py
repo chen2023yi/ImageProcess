@@ -1287,9 +1287,7 @@ class MainWindow(QMainWindow):
         self.subject_clear_button = QPushButton("Clear Subject")
         self.subject_clear_button.clicked.connect(self.clear_subject_mask)
         self.subject_clear_button.setEnabled(False)
-        self.photo_crop_meta_label = QLabel(
-            "Process the image before making an ID photo crop."
-        )
+        self.photo_crop_meta_label = QLabel("Import an image to make an ID photo crop.")
         self.photo_crop_meta_label.setObjectName("MetaLabel")
         self.photo_crop_meta_label.setWordWrap(True)
         self.photo_size_combo = ScrollFriendlyComboBox()
@@ -1317,13 +1315,26 @@ class MainWindow(QMainWindow):
         self.photo_crop_clear_button.clicked.connect(self.clear_photo_crop_box)
         self.photo_crop_clear_button.setEnabled(False)
 
-        self.original_canvas = ImageCanvas("Original preview", checkerboard=False)
+        self.original_size_badge = QLabel()
+        self.original_size_badge.setObjectName("PreviewSizeBadge")
+        self.original_size_badge.setVisible(False)
+        self.processed_size_badge = QLabel()
+        self.processed_size_badge.setObjectName("PreviewSizeBadge")
+        self.processed_size_badge.setVisible(False)
+
+        self.original_canvas = ImageCanvas(
+            "Import an image to preview the original",
+            checkerboard=False,
+        )
         self.original_canvas.image_pixel_selected.connect(self.pick_background_color)
         self.original_canvas.crop_selection_changed.connect(self.set_crop_box)
         self.original_canvas.crop_selection_cleared.connect(self.clear_crop_box)
         self.original_canvas.subject_selection_changed.connect(self.set_subject_mask)
         self.original_canvas.subject_selection_cleared.connect(self.clear_subject_mask)
-        self.processed_canvas = ImageCanvas("Cleaned preview", checkerboard=True)
+        self.processed_canvas = ImageCanvas(
+            "Apply Background or Subject to see the cleaned PNG",
+            checkerboard=True,
+        )
         self.processed_canvas.set_zoom_enabled(True)
         self.processed_canvas.setToolTip(
             "Use the mouse wheel to zoom, then right-drag to move the preview"
@@ -1355,9 +1366,16 @@ class MainWindow(QMainWindow):
             self.set_result_preview_background
         )
         self.reset_zoom_button = QPushButton("Reset Zoom")
+        self.reset_zoom_button.setObjectName("PreviewToolButton")
         self.reset_zoom_button.setToolTip("Restore the processed preview to its original fit")
         self.reset_zoom_button.clicked.connect(self.reset_processed_zoom)
         self.reset_zoom_button.setEnabled(False)
+        self.fit_zoom_button = QPushButton("Fit")
+        self.fit_zoom_button.setObjectName("PreviewToolButton")
+        self.fit_zoom_button.setToolTip("Fit the processed preview back into view")
+        self.fit_zoom_button.clicked.connect(self.reset_processed_zoom)
+        self.zoom_value_label = QLabel("100%")
+        self.zoom_value_label.setObjectName("PreviewZoomValue")
         self.processed_canvas.zoom_changed.connect(self.set_processed_zoom_state)
 
         self.output_mode_combo = ScrollFriendlyComboBox()
@@ -1376,7 +1394,7 @@ class MainWindow(QMainWindow):
         self.lightness_slider.valueChanged.connect(self.set_lightness_threshold)
 
         self.export_button = QPushButton("Export PNG")
-        self.export_button.setObjectName("SuccessButton")
+        self.export_button.setObjectName("HeaderExportButton")
         self.export_button.clicked.connect(self.export_png)
         self.export_button.setEnabled(False)
 
@@ -1401,18 +1419,29 @@ class MainWindow(QMainWindow):
         body = QHBoxLayout()
         body.setContentsMargins(16, 16, 16, 16)
         body.setSpacing(16)
-        body.addWidget(self._build_import_panel(), 0)
-        body.addWidget(self._build_preview_panel("Original", self.original_canvas), 1)
-        body.addWidget(
-            self._build_preview_panel(
-                "Cleaned PNG",
-                self.processed_canvas,
-                self.preview_background_combo,
-                self.reset_zoom_button,
-            ),
-            1,
+        import_panel = self._build_import_panel()
+        preview_workspace = self._build_preview_workspace()
+        actions_panel = self._build_actions_panel()
+
+        import_panel.setSizePolicy(
+            QSizePolicy.Policy.Fixed,
+            QSizePolicy.Policy.Expanding,
         )
-        body.addWidget(self._build_actions_panel(), 0)
+        preview_workspace.setSizePolicy(
+            QSizePolicy.Policy.Ignored,
+            QSizePolicy.Policy.Expanding,
+        )
+        actions_panel.setSizePolicy(
+            QSizePolicy.Policy.Fixed,
+            QSizePolicy.Policy.Expanding,
+        )
+
+        body.addWidget(import_panel, 0)
+        body.addWidget(preview_workspace, 1)
+        body.addWidget(actions_panel, 0)
+        body.setStretch(0, 0)
+        body.setStretch(1, 1)
+        body.setStretch(2, 0)
         layout.addLayout(body, 1)
 
         layout.addWidget(self._build_status_bar())
@@ -1421,19 +1450,66 @@ class MainWindow(QMainWindow):
     def _build_top_bar(self) -> QFrame:
         frame = QFrame()
         frame.setObjectName("TopBar")
-        frame.setFixedHeight(56)
+        frame.setFixedHeight(92)
 
         layout = QHBoxLayout(frame)
-        layout.setContentsMargins(20, 0, 20, 0)
-        layout.setSpacing(12)
+        layout.setContentsMargins(24, 12, 24, 12)
+        layout.setSpacing(18)
 
+        brand_mark = QLabel("IB")
+        brand_mark.setObjectName("HeaderBrandMark")
+        brand_mark.setFixedSize(44, 44)
+
+        title_column = QVBoxLayout()
+        title_column.setSpacing(2)
         title = QLabel("Image Background Cleaner")
         title.setObjectName("AppTitle")
+        subtitle = QLabel("Remove backgrounds and export clean PNG images")
+        subtitle.setObjectName("HeaderSubtitle")
+        title_column.addWidget(title)
+        title_column.addWidget(subtitle)
 
-        layout.addWidget(title)
-        layout.addWidget(self.color_badge)
+        file_card = QFrame()
+        file_card.setObjectName("HeaderCard")
+        file_card.setMinimumWidth(300)
+        file_layout = QHBoxLayout(file_card)
+        file_layout.setContentsMargins(14, 10, 14, 10)
+        file_layout.setSpacing(10)
+        file_icon = QLabel("IMG")
+        file_icon.setObjectName("HeaderIcon")
+        file_icon.setFixedSize(34, 34)
+        file_text = QVBoxLayout()
+        file_text.setSpacing(2)
+        self.file_name_label.setObjectName("HeaderFileName")
+        file_hint = QLabel("Current file")
+        file_hint.setObjectName("HeaderSubtitle")
+        file_text.addWidget(self.file_name_label)
+        file_text.addWidget(file_hint)
+        file_status = QLabel("Ready")
+        file_status.setObjectName("StatusReady")
+        file_layout.addWidget(file_icon)
+        file_layout.addLayout(file_text, 1)
+        file_layout.addWidget(file_status)
+
+        color_card = QFrame()
+        color_card.setObjectName("HeaderCard")
+        color_layout = QHBoxLayout(color_card)
+        color_layout.setContentsMargins(14, 10, 14, 10)
+        color_layout.setSpacing(10)
+        color_title = QLabel("Target color")
+        color_title.setObjectName("HeaderLabel")
+        self.color_badge.setObjectName("HeaderColorBadge")
+        color_layout.addWidget(color_title)
+        color_layout.addWidget(self.color_badge)
+
+        self.export_button.setMinimumWidth(140)
+
+        layout.addWidget(brand_mark)
+        layout.addLayout(title_column)
         layout.addStretch(1)
-        layout.addWidget(self.file_name_label)
+        layout.addWidget(file_card)
+        layout.addWidget(color_card)
+        layout.addWidget(self.export_button)
         return frame
 
     def _build_import_panel(self) -> QFrame:
@@ -1442,36 +1518,144 @@ class MainWindow(QMainWindow):
         frame.setFixedWidth(260)
 
         layout = QVBoxLayout(frame)
-        layout.setContentsMargins(20, 20, 20, 20)
-        layout.setSpacing(14)
+        layout.setContentsMargins(18, 18, 18, 18)
+        layout.setSpacing(12)
 
-        title = QLabel("Import")
+        title = QLabel("Workflow")
         title.setObjectName("SectionTitle")
-        hint = QLabel("Load one PNG or JPG image, then choose how to process its background.")
+        hint = QLabel("Follow the main steps from import to PNG export.")
         hint.setWordWrap(True)
         hint.setObjectName("MutedText")
 
+        def add_step(
+            number: str,
+            name: str,
+            status: str,
+            status_object: str,
+            active: bool = False,
+        ) -> None:
+            step = QFrame()
+            step.setObjectName("WorkflowStepActive" if active else "WorkflowStep")
+            step_layout = QHBoxLayout(step)
+            step_layout.setContentsMargins(14, 12, 14, 12)
+            step_layout.setSpacing(12)
+
+            number_badge = QLabel(number)
+            number_badge.setObjectName("WorkflowNumberActive" if active else "WorkflowNumber")
+            number_badge.setFixedSize(34, 34)
+
+            text_column = QVBoxLayout()
+            text_column.setSpacing(2)
+            name_label = QLabel(name)
+            name_label.setObjectName("WorkflowStepTitle")
+            status_label = QLabel(status)
+            status_label.setObjectName(status_object)
+            text_column.addWidget(name_label)
+            text_column.addWidget(status_label)
+
+            step_layout.addWidget(number_badge)
+            step_layout.addLayout(text_column, 1)
+            layout.addWidget(step)
+
+
         layout.addWidget(title)
         layout.addWidget(hint)
+        add_step("1", "Import", "Ready", "StatusReady", active=True)
+        add_step("2", "Background Removal", "Waiting", "StatusWaiting")
+        add_step("3", "Crop / Subject", "Waiting", "StatusWaiting")
+        add_step("4", "ID Photo", "Waiting", "StatusWaiting")
+        add_step("5", "Export", "Blocked", "StatusBlocked")
+        layout.addSpacing(4)
         layout.addWidget(self.drop_button)
         layout.addSpacing(8)
-        layout.addWidget(QLabel("File"))
+        file_label = QLabel("File")
+        file_label.setObjectName("HeaderLabel")
+        layout.addWidget(file_label)
         layout.addWidget(self.file_meta_label)
         layout.addStretch(1)
         return frame
+
+    def _build_preview_workspace(self) -> QFrame:
+        frame = QFrame()
+        frame.setObjectName("PreviewWorkspace")
+        frame.setMinimumWidth(0)
+
+        layout = QVBoxLayout(frame)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(12)
+
+        layout.addWidget(self._build_preview_toolbar())
+
+        previews = QHBoxLayout()
+        previews.setContentsMargins(0, 0, 0, 0)
+        previews.setSpacing(12)
+        previews.addWidget(
+            self._build_preview_panel(
+                "Original",
+                self.original_canvas,
+                self.original_size_badge,
+            ),
+            1,
+        )
+        previews.addWidget(
+            self._build_preview_panel(
+                "Cleaned PNG",
+                self.processed_canvas,
+                self.processed_size_badge,
+            ),
+            1,
+        )
+        layout.addLayout(previews, 1)
+        return frame
+
+    def _build_preview_toolbar(self) -> QFrame:
+        toolbar = QFrame()
+        toolbar.setObjectName("PreviewToolbar")
+        toolbar.setMinimumWidth(0)
+        toolbar.setSizePolicy(
+            QSizePolicy.Policy.Ignored,
+            QSizePolicy.Policy.Fixed,
+        )
+
+        layout = QHBoxLayout(toolbar)
+        layout.setContentsMargins(16, 12, 16, 12)
+        layout.setSpacing(10)
+
+        background_label = QLabel("Preview background")
+        background_label.setObjectName("PreviewToolbarLabel")
+        zoom_label = QLabel("Zoom")
+        zoom_label.setObjectName("PreviewToolbarLabel")
+
+        layout.addWidget(background_label)
+        layout.addWidget(self.preview_background_combo)
+        layout.addStretch(1)
+        layout.addWidget(zoom_label)
+        layout.addWidget(self.zoom_value_label)
+        layout.addWidget(self.reset_zoom_button)
+        layout.addWidget(self.fit_zoom_button)
+        return toolbar
 
     def _build_preview_panel(
         self,
         title_text: str,
         canvas: ImageCanvas,
-        control: QWidget | None = None,
-        extra_control: QWidget | None = None,
+        size_badge: QLabel,
     ) -> QFrame:
         frame = QFrame()
         frame.setObjectName("PreviewPanel")
+        frame.setMinimumWidth(0)
+        frame.setSizePolicy(
+            QSizePolicy.Policy.Ignored,
+            QSizePolicy.Policy.Expanding,
+        )
+        canvas.setMinimumSize(120, 220)
+        canvas.setSizePolicy(
+            QSizePolicy.Policy.Ignored,
+            QSizePolicy.Policy.Expanding,
+        )
 
         layout = QVBoxLayout(frame)
-        layout.setContentsMargins(12, 12, 12, 12)
+        layout.setContentsMargins(14, 14, 14, 14)
         layout.setSpacing(10)
 
         title = QLabel(title_text)
@@ -1480,14 +1664,8 @@ class MainWindow(QMainWindow):
         header = QHBoxLayout()
         header.setSpacing(10)
         header.addWidget(title)
+        header.addWidget(size_badge)
         header.addStretch(1)
-        if control is not None:
-            preview_label = QLabel("Preview bg")
-            preview_label.setObjectName("MetaLabel")
-            header.addWidget(preview_label)
-            header.addWidget(control)
-        if extra_control is not None:
-            header.addWidget(extra_control)
 
         layout.addLayout(header)
         layout.addWidget(canvas, 1)
@@ -1495,12 +1673,172 @@ class MainWindow(QMainWindow):
 
     def _build_actions_panel(self) -> QFrame:
         frame = QFrame()
-        frame.setObjectName("Panel")
-        frame.setFixedWidth(320)
+        frame.setObjectName("InspectorPanel")
+        frame.setFixedWidth(360)
 
         layout = QVBoxLayout(frame)
-        layout.setContentsMargins(16, 16, 16, 16)
-        layout.setSpacing(12)
+        layout.setContentsMargins(14, 14, 14, 14)
+        layout.setSpacing(10)
+
+        def make_section(
+            title_text: str,
+            *,
+            primary: bool = False,
+            hint_text: str | None = None,
+            collapsed: bool = False,
+        ) -> tuple[QFrame, QVBoxLayout]:
+            section = QFrame()
+            section.setObjectName(
+                "InspectorSectionPrimary" if primary else "InspectorSection"
+            )
+            section.setSizePolicy(
+                QSizePolicy.Policy.Expanding,
+                QSizePolicy.Policy.Preferred,
+            )
+            section_layout = QVBoxLayout(section)
+            section_layout.setContentsMargins(10, 8, 10, 10)
+            section_layout.setSpacing(6)
+
+            title_row = QHBoxLayout()
+            title_row.setContentsMargins(0, 0, 0, 0)
+            title_row.setSpacing(8)
+
+            title = QLabel(title_text)
+            title.setObjectName("InspectorSectionTitle")
+            title.setMinimumWidth(0)
+            title.setSizePolicy(
+                QSizePolicy.Policy.Ignored,
+                QSizePolicy.Policy.Preferred,
+            )
+            title_row.addWidget(title, 1)
+            title_row.addStretch(1)
+
+            body = QWidget()
+            body.setObjectName("InspectorSectionBody")
+            body.setSizePolicy(
+                QSizePolicy.Policy.Expanding,
+                QSizePolicy.Policy.Preferred,
+            )
+            body_layout = QVBoxLayout(body)
+            body_layout.setContentsMargins(0, 0, 0, 0)
+            body_layout.setSpacing(7)
+
+            if collapsed:
+                toggle_button = QPushButton("Show")
+                toggle_button.setObjectName("SectionToggleButton")
+                toggle_button.setCheckable(True)
+                toggle_button.setFixedWidth(58)
+                toggle_button.setSizePolicy(
+                    QSizePolicy.Policy.Fixed,
+                    QSizePolicy.Policy.Fixed,
+                )
+
+                def toggle_section(checked: bool) -> None:
+                    body.setVisible(checked)
+                    toggle_button.setText("Hide" if checked else "Show")
+                    section_layout.activate()
+                    body.updateGeometry()
+                    section.updateGeometry()
+
+                toggle_button.toggled.connect(toggle_section)
+                title_row.addWidget(toggle_button, 0, Qt.AlignmentFlag.AlignRight)
+                body.setVisible(False)
+
+            section_layout.addLayout(title_row)
+            if hint_text is not None:
+                hint = QLabel(hint_text)
+                hint.setObjectName("MutedText")
+                hint.setMinimumWidth(0)
+                hint.setWordWrap(True)
+                hint.setSizePolicy(
+                    QSizePolicy.Policy.Ignored,
+                    QSizePolicy.Policy.Preferred,
+                )
+                body_layout.addWidget(hint)
+            section_layout.addWidget(body)
+            return section, body_layout
+
+        def make_form_label(text: str) -> QLabel:
+            label = QLabel(text)
+            label.setObjectName("FormLabel")
+            return label
+
+        def make_stacked_field(label_text: str, control: QWidget) -> QFrame:
+            row_frame = QFrame()
+            row_frame.setObjectName("InspectorFormRow")
+            field = QVBoxLayout(row_frame)
+            field.setContentsMargins(0, 0, 0, 0)
+            field.setSpacing(4)
+            field.addWidget(make_form_label(label_text))
+            control.setMinimumWidth(0)
+            control.setSizePolicy(
+                QSizePolicy.Policy.Expanding,
+                QSizePolicy.Policy.Fixed,
+            )
+            if isinstance(control, QComboBox):
+                control.setMinimumContentsLength(1)
+                control.setSizeAdjustPolicy(
+                    QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+                )
+            field.addWidget(control)
+            return row_frame
+
+        def make_swatch_row(
+            label: QLabel,
+            swatch: QWidget,
+            value_label: QWidget,
+        ) -> QFrame:
+            row_frame = QFrame()
+            row_frame.setObjectName("InspectorSwatchRow")
+            row = QHBoxLayout(row_frame)
+            row.setContentsMargins(0, 0, 0, 0)
+            row.setSpacing(8)
+            label.setObjectName("FormLabel")
+            row.addWidget(swatch)
+
+            text_column = QVBoxLayout()
+            text_column.setContentsMargins(0, 0, 0, 0)
+            text_column.setSpacing(2)
+            text_column.addWidget(label)
+            value_label.setMinimumWidth(0)
+            value_label.setWordWrap(False)
+            value_label.setSizePolicy(
+                QSizePolicy.Policy.Ignored,
+                QSizePolicy.Policy.Preferred,
+            )
+            text_column.addWidget(value_label)
+            row.addLayout(text_column, 1)
+            return row_frame
+
+        def make_slider_field(
+            label_text: str,
+            slider: QSlider,
+            value_label: QLabel,
+        ) -> QFrame:
+            row_frame = QFrame()
+            row_frame.setObjectName("InspectorSliderRow")
+            field = QVBoxLayout(row_frame)
+            field.setContentsMargins(0, 0, 0, 0)
+            field.setSpacing(4)
+            field.addWidget(make_form_label(label_text))
+
+            control_row = QHBoxLayout()
+            control_row.setContentsMargins(0, 0, 0, 0)
+            control_row.setSpacing(8)
+            slider.setMinimumWidth(0)
+            slider.setSizePolicy(
+                QSizePolicy.Policy.Expanding,
+                QSizePolicy.Policy.Fixed,
+            )
+            value_label.setMinimumWidth(28)
+            value_label.setMaximumWidth(42)
+            value_label.setAlignment(
+                Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+            )
+            control_row.addWidget(slider, 1)
+            control_row.addWidget(value_label)
+            field.addLayout(control_row)
+            return row_frame
 
         scroll_area = QScrollArea()
         scroll_area.setObjectName("SettingsScroll")
@@ -1509,152 +1847,118 @@ class MainWindow(QMainWindow):
         scroll_area.setMinimumHeight(0)
         scroll_area.setSizePolicy(
             QSizePolicy.Policy.Expanding,
-            QSizePolicy.Policy.Ignored,
+            QSizePolicy.Policy.Expanding,
         )
         scroll_area.setWidgetResizable(True)
 
         settings = QWidget()
+        settings.setMinimumWidth(0)
+        settings.setSizePolicy(
+            QSizePolicy.Policy.Expanding,
+            QSizePolicy.Policy.Preferred,
+        )
         settings_layout = QVBoxLayout(settings)
-        settings_layout.setContentsMargins(0, 0, 8, 0)
-        settings_layout.setSpacing(10)
+        settings_layout.setContentsMargins(0, 0, 0, 0)
+        settings_layout.setSpacing(8)
+        self.mode_help_label.setMinimumWidth(0)
+        self.mode_help_label.setWordWrap(True)
+        self.mode_help_label.setMaximumHeight(42)
+        self.mode_help_label.setSizePolicy(
+            QSizePolicy.Policy.Ignored,
+            QSizePolicy.Policy.Preferred,
+        )
 
-        crop_title = QLabel("Crop")
-        crop_title.setObjectName("SectionTitle")
-
-        subject_title = QLabel("Subject")
-        subject_title.setObjectName("SectionTitle")
-
-        process_title = QLabel("Background")
-        process_title.setObjectName("SectionTitle")
-
-        process_hint = QLabel("Choose a removal mode for the background type.")
-        process_hint.setWordWrap(True)
-        process_hint.setObjectName("MutedText")
-
-        mode_label = QLabel("Mode")
-        mode_label.setObjectName("SectionTitle")
-
-        color_row = QHBoxLayout()
-        color_row.setSpacing(10)
-        color_text_column = QVBoxLayout()
-        color_text_column.setSpacing(4)
-        color_text_column.addWidget(self.color_label)
-        color_text_column.addWidget(self.color_value_label)
-        color_row.addWidget(self.color_swatch)
-        color_row.addLayout(color_text_column, 1)
-
-        tolerance_header = QHBoxLayout()
-        tolerance_header.setSpacing(8)
-        tolerance_title = QLabel("Color tolerance")
-        tolerance_title.setObjectName("SectionTitle")
-        tolerance_header.addWidget(tolerance_title)
-        tolerance_header.addStretch(1)
-        tolerance_header.addWidget(self.tolerance_value_label)
-
-        tolerance_hint = QLabel("Used by Picked color mode.")
-        tolerance_hint.setWordWrap(True)
-        tolerance_hint.setObjectName("MutedText")
-
-        lightness_header = QHBoxLayout()
-        lightness_header.setSpacing(8)
-        lightness_title = QLabel("Light cutoff")
-        lightness_title.setObjectName("SectionTitle")
-        lightness_header.addWidget(lightness_title)
-        lightness_header.addStretch(1)
-        lightness_header.addWidget(self.lightness_value_label)
-
-        lightness_hint = QLabel("Lower values remove more light gray or white background.")
-        lightness_hint.setWordWrap(True)
-        lightness_hint.setObjectName("MutedText")
-
-        output_title = QLabel("Output")
-        output_title.setObjectName("SectionTitle")
-
-        photo_title = QLabel("ID Photo")
-        photo_title.setObjectName("SectionTitle")
-
-        photo_size_label = QLabel("Size")
-        photo_size_label.setObjectName("SectionTitle")
+        photo_size_label = make_form_label("Size")
 
         custom_photo_row = QHBoxLayout()
         custom_photo_row.setSpacing(8)
         custom_photo_row.addWidget(self.photo_width_input)
         custom_photo_row.addWidget(self.photo_height_input)
 
-        subject_brush_header = QHBoxLayout()
-        subject_brush_header.setSpacing(8)
-        subject_brush_title = QLabel("Brush size")
-        subject_brush_title.setObjectName("SectionTitle")
-        subject_brush_header.addWidget(subject_brush_title)
-        subject_brush_header.addStretch(1)
-        subject_brush_header.addWidget(self.subject_brush_value_label)
-
-        replacement_row = QHBoxLayout()
-        replacement_row.setSpacing(10)
-        replacement_text_column = QVBoxLayout()
-        replacement_text_column.setSpacing(4)
         replacement_label = QLabel("Background color")
-        replacement_label.setObjectName("MetaLabel")
-        replacement_text_column.addWidget(replacement_label)
-        replacement_text_column.addWidget(self.replacement_color_value_label)
-        replacement_row.addWidget(self.replacement_color_swatch)
-        replacement_row.addLayout(replacement_text_column, 1)
 
-        result_title = QLabel("Result")
-        result_title.setObjectName("SectionTitle")
+        background_section, background_layout = make_section(
+            "Background",
+            primary=True,
+            hint_text="Removal and replacement controls.",
+        )
+        background_layout.addWidget(make_stacked_field("Mode", self.mode_combo))
+        background_layout.addWidget(self.mode_help_label)
+        background_layout.addWidget(
+            make_swatch_row(self.color_label, self.color_swatch, self.color_value_label)
+        )
+        background_layout.addWidget(
+            make_slider_field(
+                "Color tolerance",
+                self.tolerance_slider,
+                self.tolerance_value_label,
+            )
+        )
+        background_layout.addWidget(
+            make_slider_field(
+                "Light cutoff",
+                self.lightness_slider,
+                self.lightness_value_label,
+            )
+        )
+        background_layout.addWidget(make_stacked_field("Output", self.output_mode_combo))
+        background_layout.addWidget(
+            make_swatch_row(
+                replacement_label,
+                self.replacement_color_swatch,
+                self.replacement_color_value_label,
+            )
+        )
+        self.process_button.setSizePolicy(
+            QSizePolicy.Policy.Expanding,
+            QSizePolicy.Policy.Fixed,
+        )
+        background_layout.addWidget(self.process_button)
 
-        settings_layout.addWidget(crop_title)
-        settings_layout.addWidget(self.crop_meta_label)
-        settings_layout.addWidget(self.crop_select_button)
-        settings_layout.addWidget(self.crop_apply_button)
-        settings_layout.addWidget(self.crop_reset_button)
-        settings_layout.addSpacing(6)
-        settings_layout.addWidget(subject_title)
-        settings_layout.addWidget(self.subject_meta_label)
-        settings_layout.addWidget(self.subject_select_button)
-        settings_layout.addWidget(self.subject_refine_button)
-        settings_layout.addWidget(self.subject_brush_mode_combo)
-        settings_layout.addLayout(subject_brush_header)
-        settings_layout.addWidget(self.subject_brush_slider)
-        settings_layout.addWidget(self.subject_apply_button)
-        settings_layout.addWidget(self.subject_clear_button)
-        settings_layout.addSpacing(6)
-        settings_layout.addWidget(process_title)
-        settings_layout.addWidget(process_hint)
-        settings_layout.addWidget(mode_label)
-        settings_layout.addWidget(self.mode_combo)
-        settings_layout.addWidget(self.mode_help_label)
-        settings_layout.addLayout(color_row)
-        settings_layout.addSpacing(2)
-        settings_layout.addLayout(tolerance_header)
-        settings_layout.addWidget(self.tolerance_slider)
-        settings_layout.addWidget(tolerance_hint)
-        settings_layout.addSpacing(2)
-        settings_layout.addLayout(lightness_header)
-        settings_layout.addWidget(self.lightness_slider)
-        settings_layout.addWidget(lightness_hint)
-        settings_layout.addSpacing(2)
-        settings_layout.addWidget(output_title)
-        settings_layout.addWidget(self.output_mode_combo)
-        settings_layout.addLayout(replacement_row)
-        settings_layout.addSpacing(6)
-        settings_layout.addWidget(photo_title)
-        settings_layout.addWidget(self.photo_crop_meta_label)
-        settings_layout.addWidget(photo_size_label)
-        settings_layout.addWidget(self.photo_size_combo)
-        settings_layout.addLayout(custom_photo_row)
-        settings_layout.addWidget(self.photo_crop_select_button)
-        settings_layout.addWidget(self.photo_crop_apply_button)
-        settings_layout.addWidget(self.photo_crop_clear_button)
+        crop_subject_section, crop_subject_layout = make_section(
+            "Crop / Subject",
+            collapsed=True,
+        )
+        crop_subject_layout.addWidget(self.crop_meta_label)
+        crop_subject_layout.addWidget(self.crop_select_button)
+        crop_subject_layout.addWidget(self.crop_apply_button)
+        crop_subject_layout.addWidget(self.crop_reset_button)
+        crop_subject_layout.addSpacing(4)
+        crop_subject_layout.addWidget(self.subject_meta_label)
+        crop_subject_layout.addWidget(self.subject_select_button)
+        crop_subject_layout.addWidget(self.subject_refine_button)
+        crop_subject_layout.addWidget(self.subject_brush_mode_combo)
+        crop_subject_layout.addWidget(
+            make_slider_field(
+                "Brush size",
+                self.subject_brush_slider,
+                self.subject_brush_value_label,
+            )
+        )
+        crop_subject_layout.addWidget(self.subject_apply_button)
+        crop_subject_layout.addWidget(self.subject_clear_button)
+
+        photo_section, photo_layout = make_section("ID Photo", collapsed=True)
+        photo_layout.addWidget(self.photo_crop_meta_label)
+        photo_layout.addWidget(photo_size_label)
+        photo_layout.addWidget(self.photo_size_combo)
+        photo_layout.addLayout(custom_photo_row)
+        photo_layout.addWidget(self.photo_crop_select_button)
+        photo_layout.addWidget(self.photo_crop_apply_button)
+        photo_layout.addWidget(self.photo_crop_clear_button)
+
+        result_section, result_layout = make_section("Result / Export")
+        result_layout.addWidget(self.result_meta_label)
+
+        settings_layout.addWidget(background_section)
+        settings_layout.addWidget(crop_subject_section)
+        settings_layout.addWidget(photo_section)
         settings_layout.addStretch(1)
 
         scroll_area.setWidget(settings)
 
         layout.addWidget(scroll_area, 1)
-        layout.addWidget(self.process_button)
-        layout.addWidget(result_title)
-        layout.addWidget(self.result_meta_label)
-        layout.addWidget(self.export_button)
+        layout.addWidget(result_section)
         return frame
 
     def _build_status_bar(self) -> QFrame:
@@ -1754,7 +2058,9 @@ class MainWindow(QMainWindow):
         )
         self.result_meta_label.setText("Ready to process the background.")
         self.original_canvas.set_pixmap(self._pil_to_pixmap(image))
+        self._set_preview_size_badge(self.original_size_badge, image)
         self.processed_canvas.set_pixmap(None)
+        self._set_preview_size_badge(self.processed_size_badge, None)
         self._reset_photo_crop_selection()
         self._refresh_process_button()
         self.crop_select_button.setText("Select Crop Area")
@@ -1936,6 +2242,7 @@ class MainWindow(QMainWindow):
         self.crop_box = None
         self._clear_subject_mask(discard_result=False)
         self.original_canvas.set_pixmap(self._pil_to_pixmap(cropped_image))
+        self._set_preview_size_badge(self.original_size_badge, cropped_image)
         self._stop_crop_selection(clear_selection=True)
         self._discard_result(
             "Image cropped. Export PNG directly or process the background."
@@ -1962,6 +2269,7 @@ class MainWindow(QMainWindow):
         self.crop_box = None
         self._clear_subject_mask(discard_result=False)
         self.original_canvas.set_pixmap(self._pil_to_pixmap(self.original_image))
+        self._set_preview_size_badge(self.original_size_badge, self.original_image)
         self._stop_crop_selection(clear_selection=True)
         self._discard_result("Image restored. Ready to process the background.")
         self._update_file_meta()
@@ -1974,7 +2282,7 @@ class MainWindow(QMainWindow):
 
     def set_photo_size_mode(self, _index: int | None = None) -> None:
         self._refresh_photo_crop_controls()
-        if self.processed_canvas.is_crop_enabled() and self.processed_result is not None:
+        if self.processed_canvas.is_crop_enabled() and self._photo_crop_source_image() is not None:
             self._start_photo_crop_selection()
 
     def set_custom_photo_size(self, _value: int | None = None) -> None:
@@ -1982,7 +2290,7 @@ class MainWindow(QMainWindow):
         if (
             self.photo_size_combo.currentData() == PHOTO_SIZE_CUSTOM
             and self.processed_canvas.is_crop_enabled()
-            and self.processed_result is not None
+            and self._photo_crop_source_image() is not None
         ):
             self._start_photo_crop_selection()
 
@@ -1993,10 +2301,10 @@ class MainWindow(QMainWindow):
                 "Wait for detection to finish before cropping the target image.",
             )
             return
-        if self.processed_result is None:
+        if self._photo_crop_source_image() is None:
             self._show_error(
-                "No target image",
-                "Apply the subject or background first, then crop the target image.",
+                "No image loaded",
+                "Import an image before making an ID photo crop.",
             )
             return
 
@@ -2030,20 +2338,21 @@ class MainWindow(QMainWindow):
         self.processed_canvas.set_crop_aspect_ratio(None)
         self.processed_canvas.clear_crop_selection()
         self.photo_crop_select_button.setText("Select ID Photo Crop")
-        if self.processed_result is None:
+        if self._photo_crop_source_image() is None:
             self.photo_crop_meta_label.setText(
-                "Process the image before making an ID photo crop."
+                "Import an image to make an ID photo crop."
             )
         else:
             output_width, output_height = self._current_photo_output_size()
             self.photo_crop_meta_label.setText(
                 f"Ready for {output_width} x {output_height}px output.\n"
-                "Click Select ID Photo Crop to place a crop box on the target image."
+                "Click Select ID Photo Crop to place a crop box on the current image."
             )
         self._refresh_photo_crop_controls()
 
     def apply_photo_crop(self) -> None:
-        if self.processed_result is None or self.photo_crop_box is None:
+        source_image = self._photo_crop_source_image()
+        if source_image is None or self.photo_crop_box is None:
             return
 
         output_size = self._current_photo_output_size()
@@ -2060,7 +2369,7 @@ class MainWindow(QMainWindow):
 
         try:
             photo_image = crop_and_resize_image(
-                self.processed_result.image,
+                source_image,
                 crop_box,
                 output_size,
             )
@@ -2072,9 +2381,14 @@ class MainWindow(QMainWindow):
             crop_box,
             output_size,
         )
+        removed_pixels = (
+            self.processed_result.removed_pixels
+            if self.processed_result is not None
+            else 0
+        )
         self.processed_result = ProcessResult(
             image=photo_image,
-            removed_pixels=self.processed_result.removed_pixels,
+            removed_pixels=removed_pixels,
         )
         self.processed_result_source = "photo"
         self._set_processed_preview(photo_image, keep_photo_mask=True)
@@ -2189,17 +2503,18 @@ class MainWindow(QMainWindow):
         crop_box: tuple[int, int, int, int],
         output_size: tuple[int, int],
     ) -> Image.Image | None:
-        if self.processed_result is None:
+        source_image = self._photo_crop_source_image()
+        if source_image is None:
             return None
 
         source_mask: Image.Image | None = None
         if (
             self.subject_mask is not None
-            and self.subject_mask.size == self.processed_result.image.size
+            and self.subject_mask.size == source_image.size
         ):
             source_mask = self.subject_mask
         else:
-            source_mask = self._alpha_mask_from_image(self.processed_result.image)
+            source_mask = self._alpha_mask_from_image(source_image)
 
         if source_mask is None:
             return None
@@ -2458,6 +2773,7 @@ class MainWindow(QMainWindow):
     def set_processed_zoom_state(self, zoom_factor: float) -> None:
         zoomed = zoom_factor > 1.001
         self.reset_zoom_button.setEnabled(zoomed)
+        self.zoom_value_label.setText(f"{round(zoom_factor * 100):d}%")
 
     def set_output_mode(self, _index: int | None = None) -> None:
         self.output_mode = self.output_mode_combo.currentData()
@@ -2531,16 +2847,41 @@ class MainWindow(QMainWindow):
         if not keep_photo_mask:
             self.photo_subject_mask = None
         self.processed_canvas.set_pixmap(self._pil_to_pixmap(image))
+        self._set_preview_size_badge(self.processed_size_badge, image)
         self._reset_photo_crop_selection()
 
-    def _start_photo_crop_selection(self) -> None:
-        if self.processed_result is None:
+    @staticmethod
+    def _set_preview_size_badge(label: QLabel, image: Image.Image | None) -> None:
+        if image is None:
+            label.clear()
+            label.setVisible(False)
             return
+
+        label.setText(f"{image.width} x {image.height}")
+        label.setVisible(True)
+
+    def _photo_crop_source_image(self) -> Image.Image | None:
+        if self.processed_result is not None:
+            return self.processed_result.image
+        return self.original_image
+
+    def _start_photo_crop_selection(self) -> None:
+        source_image = self._photo_crop_source_image()
+        if source_image is None:
+            return
+
+        if self.processed_result is None:
+            self.processed_canvas.set_pixmap(self._pil_to_pixmap(source_image))
+            self._set_preview_size_badge(self.processed_size_badge, source_image)
+            self.result_meta_label.setText(
+                "ID photo crop uses the imported image.\n"
+                "Apply the crop to enable export."
+            )
 
         output_width, output_height = self._current_photo_output_size()
         aspect_ratio = output_width / output_height
         crop_box = self._default_photo_crop_box(
-            self.processed_result.image.size,
+            source_image.size,
             aspect_ratio,
             preferred_box=self.processed_canvas.visible_image_box(),
         )
@@ -2565,30 +2906,30 @@ class MainWindow(QMainWindow):
         self.processed_canvas.set_crop_aspect_ratio(None)
         self.processed_canvas.clear_crop_selection()
         self.photo_crop_select_button.setText("Select ID Photo Crop")
-        if self.processed_result is None:
+        if self._photo_crop_source_image() is None:
             self.photo_crop_meta_label.setText(
-                "Process the image before making an ID photo crop."
+                "Import an image to make an ID photo crop."
             )
         else:
             output_width, output_height = self._current_photo_output_size()
             self.photo_crop_meta_label.setText(
                 f"Ready for {output_width} x {output_height}px output.\n"
-                "Click Select ID Photo Crop to place a crop box on the target image."
+                "Click Select ID Photo Crop to place a crop box on the current image."
             )
         self._refresh_photo_crop_controls()
 
     def _refresh_photo_crop_controls(self) -> None:
-        has_result = (
-            self.processed_result is not None
+        has_source = (
+            self._photo_crop_source_image() is not None
             and not self._is_subject_detection_running()
         )
         custom_mode = self.photo_size_combo.currentData() == PHOTO_SIZE_CUSTOM
         self.photo_width_input.setEnabled(custom_mode)
         self.photo_height_input.setEnabled(custom_mode)
-        self.photo_crop_select_button.setEnabled(has_result)
-        self.photo_crop_apply_button.setEnabled(has_result and self.photo_crop_box is not None)
+        self.photo_crop_select_button.setEnabled(has_source)
+        self.photo_crop_apply_button.setEnabled(has_source and self.photo_crop_box is not None)
         self.photo_crop_clear_button.setEnabled(
-            has_result
+            has_source
             and (self.photo_crop_box is not None or self.processed_canvas.is_crop_enabled())
         )
 
@@ -2771,6 +3112,7 @@ class MainWindow(QMainWindow):
         self.processed_result_source = None
         self.photo_subject_mask = None
         self.processed_canvas.set_pixmap(None)
+        self._set_preview_size_badge(self.processed_size_badge, None)
         self.result_meta_label.setText(message)
         self._reset_photo_crop_selection()
         self._refresh_export_button()

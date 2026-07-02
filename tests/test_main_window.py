@@ -217,6 +217,29 @@ class MainWindowCropExportTests(unittest.TestCase):
         self.assertEqual(self.window._default_export_name(), "portrait_photo.png")
         self.assertIn("Photo output: 295 x 413px", self.window.result_meta_label.text())
 
+    def test_id_photo_crop_can_start_from_imported_image_without_processing(self) -> None:
+        image = Image.new("RGBA", (80, 120), (0, 0, 255, 255))
+        self.window.source_path = Path("portrait.jpg")
+        self.window.loaded_image = image.copy()
+        self.window.original_image = image.copy()
+        self.window._refresh_photo_crop_controls()
+
+        self.assertTrue(self.window.photo_crop_select_button.isEnabled())
+        self.assertFalse(self.window.export_button.isEnabled())
+
+        self.window.toggle_photo_crop_selection()
+        self.assertIsNotNone(self.window.photo_crop_box)
+        self.assertIsNone(self.window.processed_result)
+
+        self.window.apply_photo_crop()
+        export_image = self.window._export_image()
+
+        self.assertIsNotNone(export_image)
+        self.assertEqual(export_image.size, (295, 413))
+        self.assertEqual(self.window.processed_result_source, "photo")
+        self.assertTrue(self.window.export_button.isEnabled())
+        self.assertEqual(self.window._default_export_name(), "portrait_photo.png")
+
     def test_apply_background_after_id_photo_crop_preserves_photo_size(self) -> None:
         image = Image.new("RGBA", (20, 20), "white")
         for y in range(7, 14):
