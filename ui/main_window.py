@@ -41,6 +41,7 @@ from image_processor import (
     DEFAULT_TOLERANCE,
     MODE_COLOR,
     MODE_LIGHT_NEUTRAL,
+    OUTPUT_IMAGE,
     OUTPUT_SOLID,
     OUTPUT_TRANSPARENT,
     PURE_GREEN,
@@ -55,6 +56,8 @@ from image_processor import (
     paint_subject_mask,
     remove_background,
     save_png,
+    subject_bounding_box,
+    subject_layer_from_mask,
 )
 
 
@@ -124,6 +127,8 @@ class ImageCanvas(QWidget):
     crop_selection_cleared = Signal()
     subject_selection_changed = Signal(object)
     subject_selection_cleared = Signal()
+    subject_position_changed = Signal(int, int)
+    subject_position_change_finished = Signal(int, int)
     zoom_changed = Signal(float)
 
     def __init__(self, empty_text: str, checkerboard: bool = False) -> None:
@@ -157,6 +162,10 @@ class ImageCanvas(QWidget):
         self._subject_brush_active = False
         self._subject_brush_last_point: tuple[int, int] | None = None
         self._subject_brush_preview_point: QPoint | None = None
+        self._subject_position_pixmap: QPixmap | None = None
+        self._subject_position: tuple[int, int] | None = None
+        self._subject_position_drag_active = False
+        self._subject_position_drag_offset: QPoint | None = None
         self.setMinimumSize(320, 360)
         self.setMouseTracking(True)
 
@@ -178,8 +187,40 @@ class ImageCanvas(QWidget):
         self._subject_brush_active = False
         self._subject_brush_last_point = None
         self._subject_brush_preview_point = None
+        self._subject_position_pixmap = None
+        self._subject_position = None
+        self._subject_position_drag_active = False
+        self._subject_position_drag_offset = None
         self.update()
         self.zoom_changed.emit(self._zoom_factor)
+
+    def set_subject_position_overlay(
+        self,
+        background_pixmap: QPixmap,
+        subject_pixmap: QPixmap,
+        position: tuple[int, int],
+    ) -> None:
+        self.set_pixmap(background_pixmap)
+        self._subject_position_pixmap = subject_pixmap
+        self._subject_position = self._clamp_subject_position(position)
+        self._refresh_cursor()
+        self.update()
+
+    def set_subject_position(self, position: tuple[int, int]) -> None:
+        if not self._can_use_subject_position_overlay():
+            return
+
+        self._subject_position = self._clamp_subject_position(position)
+        self._refresh_cursor()
+        self.update()
+
+    def clear_subject_position_overlay(self) -> None:
+        self._subject_position_pixmap = None
+        self._subject_position = None
+        self._subject_position_drag_active = False
+        self._subject_position_drag_offset = None
+        self._refresh_cursor()
+        self.update()
 
     def set_pick_enabled(self, enabled: bool) -> None:
         self._pick_enabled = enabled
@@ -382,6 +423,7 @@ class ImageCanvas(QWidget):
             Qt.TransformationMode.SmoothTransformation,
         )
         painter.drawPixmap(self._image_rect.topLeft(), scaled)
+        self._paint_subject_position_overlay(painter)
         self._paint_crop_selection(painter)
         self._paint_subject_selection(painter)
 
@@ -431,6 +473,23 @@ class ImageCanvas(QWidget):
             self.setCursor(Qt.CursorShape.ClosedHandCursor)
             event.accept()
             return
+
+        if self._can_drag_subject_position() and event.button() == Qt.MouseButton.LeftButton:
+            position = event.position().toPoint()
+            subject_rect = self._subject_position_widget_rect()
+            if subject_rect.contains(position):
+                image_point = self._widget_point_to_image_point(
+                    self._clamp_to_image_rect(position)
+                )
+                subject_left, subject_top = self._subject_position
+                self._subject_position_drag_active = True
+                self._subject_position_drag_offset = QPoint(
+                    image_point[0] - subject_left,
+                    image_point[1] - subject_top,
+                )
+                self.setCursor(Qt.CursorShape.ClosedHandCursor)
+                event.accept()
+                return
 
         if self._crop_enabled:
             bounds_rect = self._crop_bounds_rect()
@@ -530,6 +589,26 @@ class ImageCanvas(QWidget):
             event.accept()
             return
 
+        if (
+            self._subject_position_drag_active
+            and self._subject_position_drag_offset is not None
+        ):
+            image_point = self._widget_point_to_image_point(
+                self._clamp_to_image_rect(event.position().toPoint())
+            )
+            next_position = self._clamp_subject_position(
+                (
+                    image_point[0] - self._subject_position_drag_offset.x(),
+                    image_point[1] - self._subject_position_drag_offset.y(),
+                )
+            )
+            if next_position != self._subject_position:
+                self._subject_position = next_position
+                self.subject_position_changed.emit(*next_position)
+                self.update()
+            event.accept()
+            return
+
         if self._crop_enabled and self._crop_anchor is not None:
             current = self._clamp_to_crop_bounds(event.position().toPoint())
             self._active_crop_rect = self._constrained_crop_rect(
@@ -565,6 +644,10 @@ class ImageCanvas(QWidget):
             self._refresh_cursor(event.position().toPoint())
             event.accept()
             return
+        if self._can_drag_subject_position():
+            self._refresh_cursor(event.position().toPoint())
+            event.accept()
+            return
         super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event) -> None:  # noqa: ANN001
@@ -573,6 +656,16 @@ class ImageCanvas(QWidget):
             self._subject_brush_last_point = None
             if self._subject_mask is not None:
                 self.subject_selection_changed.emit(self._subject_mask.copy())
+            self.update()
+            event.accept()
+            return
+
+        if self._subject_position_drag_active:
+            self._subject_position_drag_active = False
+            self._subject_position_drag_offset = None
+            if self._subject_position is not None:
+                self.subject_position_change_finished.emit(*self._subject_position)
+            self._refresh_cursor(event.position().toPoint())
             self.update()
             event.accept()
             return
@@ -707,6 +800,33 @@ class ImageCanvas(QWidget):
         painter.setBrush(QColor("#FFFFFF"))
         for handle_rect in self._crop_handle_rects(crop_rect).values():
             painter.drawRect(handle_rect)
+
+    def _paint_subject_position_overlay(self, painter: QPainter) -> None:
+        if not self._can_use_subject_position_overlay():
+            return
+
+        subject_rect = self._subject_position_widget_rect()
+        if subject_rect.isNull():
+            return
+
+        painter.save()
+        painter.setClipRect(self._image_rect)
+        scaled_subject = self._subject_position_pixmap.scaled(
+            subject_rect.size(),
+            Qt.AspectRatioMode.IgnoreAspectRatio,
+            Qt.TransformationMode.SmoothTransformation,
+        )
+        painter.drawPixmap(subject_rect.topLeft(), scaled_subject)
+        painter.setClipRect(self.rect())
+        outline_color = (
+            QColor("#60A5FA")
+            if self._subject_position_drag_active
+            else QColor("#2563EB")
+        )
+        painter.setPen(QPen(outline_color, 2))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawRect(subject_rect.adjusted(0, 0, -1, -1))
+        painter.restore()
 
     def _paint_subject_selection(self, painter: QPainter) -> None:
         if self._subject_mask is None or self._image_rect.isNull():
@@ -851,6 +971,7 @@ class ImageCanvas(QWidget):
             and not self._pick_enabled
             and (not self._crop_enabled or self._crop_fixed_to_view)
             and not self._subject_enabled
+            and not self._subject_position_drag_active
         )
 
     def _pan_bounds_rect(self) -> QRect:
@@ -1039,12 +1160,78 @@ class ImageCanvas(QWidget):
         self._subject_brush_last_point = image_point
         self.update()
 
-    def _widget_point_to_image_point(self, point: QPoint) -> tuple[int, int]:
-        scale_x = self._pixmap.width() / self._image_rect.width()
-        scale_y = self._pixmap.height() / self._image_rect.height()
+    def _can_use_subject_position_overlay(self) -> bool:
+        return (
+            self._pixmap is not None
+            and not self._pixmap.isNull()
+            and self._subject_position_pixmap is not None
+            and not self._subject_position_pixmap.isNull()
+            and self._subject_position is not None
+        )
 
-        image_x = int(round((point.x() - self._image_rect.left()) * scale_x))
-        image_y = int(round((point.y() - self._image_rect.top()) * scale_y))
+    def _can_drag_subject_position(self) -> bool:
+        return (
+            self._can_use_subject_position_overlay()
+            and not self._pick_enabled
+            and not self._crop_enabled
+            and not self._subject_enabled
+        )
+
+    def _subject_position_widget_rect(self) -> QRect:
+        if not self._can_use_subject_position_overlay():
+            return QRect()
+
+        image_rect = self._current_image_rect()
+        if image_rect.isNull():
+            return QRect()
+
+        left, top = self._subject_position
+        scale_x = image_rect.width() / self._pixmap.width()
+        scale_y = image_rect.height() / self._pixmap.height()
+        x = image_rect.left() + round(left * scale_x)
+        y = image_rect.top() + round(top * scale_y)
+        width = max(1, round(self._subject_position_pixmap.width() * scale_x))
+        height = max(1, round(self._subject_position_pixmap.height() * scale_y))
+        return QRect(x, y, width, height)
+
+    def _clamp_subject_position(
+        self,
+        position: tuple[int, int],
+    ) -> tuple[int, int]:
+        if (
+            self._pixmap is None
+            or self._pixmap.isNull()
+            or self._subject_position_pixmap is None
+            or self._subject_position_pixmap.isNull()
+        ):
+            return (int(position[0]), int(position[1]))
+
+        subject_width = self._subject_position_pixmap.width()
+        subject_height = self._subject_position_pixmap.height()
+        background_width = self._pixmap.width()
+        background_height = self._pixmap.height()
+        x_delta = background_width - subject_width
+        y_delta = background_height - subject_height
+        x_min = min(0, x_delta)
+        x_max = max(0, x_delta)
+        y_min = min(0, y_delta)
+        y_max = max(0, y_delta)
+        left, top = (int(value) for value in position)
+        return (
+            max(x_min, min(x_max, left)),
+            max(y_min, min(y_max, top)),
+        )
+
+    def _widget_point_to_image_point(self, point: QPoint) -> tuple[int, int]:
+        image_rect = self._current_image_rect()
+        if image_rect.isNull():
+            image_rect = self._image_rect
+
+        scale_x = self._pixmap.width() / image_rect.width()
+        scale_y = self._pixmap.height() / image_rect.height()
+
+        image_x = int(round((point.x() - image_rect.left()) * scale_x))
+        image_y = int(round((point.y() - image_rect.top()) * scale_y))
         image_x = max(0, min(self._pixmap.width() - 1, image_x))
         image_y = max(0, min(self._pixmap.height() - 1, image_y))
         return (image_x, image_y)
@@ -1148,6 +1335,14 @@ class ImageCanvas(QWidget):
                 self.setCursor(Qt.CursorShape.OpenHandCursor)
             else:
                 self.setCursor(Qt.CursorShape.CrossCursor)
+        elif self._can_drag_subject_position():
+            if (
+                position is not None
+                and self._subject_position_widget_rect().contains(position)
+            ):
+                self.setCursor(Qt.CursorShape.SizeAllCursor)
+            else:
+                self.unsetCursor()
         elif self._can_pan_zoom():
             if position is None or self._pan_bounds_rect().contains(position):
                 self.setCursor(Qt.CursorShape.OpenHandCursor)
@@ -1191,7 +1386,7 @@ class ImageCanvas(QWidget):
 class MainWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
-        self.setWindowTitle("Image Background Cleaner")
+        self.setWindowTitle("Image Editor")
         self.resize(1280, 800)
         self.setMinimumSize(1040, 680)
         self.setAcceptDrops(True)
@@ -1214,6 +1409,11 @@ class MainWindow(QMainWindow):
         self.lightness_threshold = DEFAULT_LIGHTNESS_THRESHOLD
         self.output_mode = OUTPUT_TRANSPARENT
         self.replacement_color = DEFAULT_REPLACEMENT_COLOR
+        self.replacement_image: Image.Image | None = None
+        self.replacement_image_path: Path | None = None
+        self.subject_background_position: tuple[int, int] | None = None
+        self.subject_background_result_mode: str | None = None
+        self._updating_subject_position_controls = False
 
         self.file_name_label = QLabel("No image loaded")
         self.file_name_label.setObjectName("MutedText")
@@ -1246,6 +1446,50 @@ class MainWindow(QMainWindow):
             "Click to choose the replacement background color"
         )
         self.replacement_color_swatch.clicked.connect(self.choose_replacement_color)
+        self.replacement_image_value_label = QLabel("No image selected")
+        self.replacement_image_value_label.setObjectName("MetaLabel")
+        self.replacement_image_value_label.setWordWrap(True)
+        self.replacement_image_button = QPushButton("Choose Image")
+        self.replacement_image_button.clicked.connect(self.choose_replacement_image)
+        self.replacement_image_clear_button = QPushButton("Clear")
+        self.replacement_image_clear_button.clicked.connect(self.clear_replacement_image)
+        self.subject_position_x_input = QSpinBox()
+        self.subject_position_x_input.setRange(-100000, 100000)
+        self.subject_position_x_input.setPrefix("X ")
+        self.subject_position_x_input.setSuffix(" px")
+        self.subject_position_x_input.setKeyboardTracking(False)
+        self.subject_position_x_input.setMinimumWidth(0)
+        self.subject_position_x_input.setMaximumWidth(132)
+        self.subject_position_x_input.setSizePolicy(
+            QSizePolicy.Policy.Ignored,
+            QSizePolicy.Policy.Fixed,
+        )
+        self.subject_position_x_input.valueChanged.connect(
+            self.set_subject_background_x
+        )
+        self.subject_position_y_input = QSpinBox()
+        self.subject_position_y_input.setRange(-100000, 100000)
+        self.subject_position_y_input.setPrefix("Y ")
+        self.subject_position_y_input.setSuffix(" px")
+        self.subject_position_y_input.setKeyboardTracking(False)
+        self.subject_position_y_input.setMinimumWidth(0)
+        self.subject_position_y_input.setMaximumWidth(132)
+        self.subject_position_y_input.setSizePolicy(
+            QSizePolicy.Policy.Ignored,
+            QSizePolicy.Policy.Fixed,
+        )
+        self.subject_position_y_input.valueChanged.connect(
+            self.set_subject_background_y
+        )
+        self.subject_position_center_button = QPushButton("Center Subject")
+        self.subject_position_center_button.setMinimumWidth(0)
+        self.subject_position_center_button.setSizePolicy(
+            QSizePolicy.Policy.Expanding,
+            QSizePolicy.Policy.Fixed,
+        )
+        self.subject_position_center_button.clicked.connect(
+            self.center_subject_on_background
+        )
         self.crop_meta_label = QLabel("Import an image to crop it.")
         self.crop_meta_label.setObjectName("MetaLabel")
         self.crop_meta_label.setWordWrap(True)
@@ -1332,7 +1576,7 @@ class MainWindow(QMainWindow):
         self.original_canvas.subject_selection_changed.connect(self.set_subject_mask)
         self.original_canvas.subject_selection_cleared.connect(self.clear_subject_mask)
         self.processed_canvas = ImageCanvas(
-            "Apply Background or Subject to see the cleaned PNG",
+            "Apply an edit to preview the result",
             checkerboard=True,
         )
         self.processed_canvas.set_zoom_enabled(True)
@@ -1377,10 +1621,17 @@ class MainWindow(QMainWindow):
         self.zoom_value_label = QLabel("100%")
         self.zoom_value_label.setObjectName("PreviewZoomValue")
         self.processed_canvas.zoom_changed.connect(self.set_processed_zoom_state)
+        self.processed_canvas.subject_position_changed.connect(
+            self.set_subject_background_position_from_canvas
+        )
+        self.processed_canvas.subject_position_change_finished.connect(
+            self.finish_subject_background_position_drag
+        )
 
         self.output_mode_combo = ScrollFriendlyComboBox()
         self.output_mode_combo.addItem("Transparent", OUTPUT_TRANSPARENT)
         self.output_mode_combo.addItem("Solid color", OUTPUT_SOLID)
+        self.output_mode_combo.addItem("Image", OUTPUT_IMAGE)
         self.output_mode_combo.currentIndexChanged.connect(self.set_output_mode)
 
         self.tolerance_slider = ScrollFriendlySlider(Qt.Orientation.Horizontal)
@@ -1401,6 +1652,7 @@ class MainWindow(QMainWindow):
         self.setCentralWidget(self._build_content())
         self._set_background_color(PURE_GREEN, invalidate_result=False)
         self._set_replacement_color(DEFAULT_REPLACEMENT_COLOR, invalidate_result=False)
+        self._update_replacement_image_display()
         self._update_tolerance_display()
         self._update_lightness_display()
         self._refresh_mode_controls()
@@ -1456,15 +1708,15 @@ class MainWindow(QMainWindow):
         layout.setContentsMargins(24, 12, 24, 12)
         layout.setSpacing(18)
 
-        brand_mark = QLabel("IB")
+        brand_mark = QLabel("IE")
         brand_mark.setObjectName("HeaderBrandMark")
         brand_mark.setFixedSize(44, 44)
 
         title_column = QVBoxLayout()
         title_column.setSpacing(2)
-        title = QLabel("Image Background Cleaner")
+        title = QLabel("Image Editor")
         title.setObjectName("AppTitle")
-        subtitle = QLabel("Remove backgrounds and export clean PNG images")
+        subtitle = QLabel("Edit backgrounds, subjects, crops, and export images")
         subtitle.setObjectName("HeaderSubtitle")
         title_column.addWidget(title)
         title_column.addWidget(subtitle)
@@ -1521,50 +1773,49 @@ class MainWindow(QMainWindow):
         layout.setContentsMargins(18, 18, 18, 18)
         layout.setSpacing(12)
 
-        title = QLabel("Workflow")
+        title = QLabel("Tools")
         title.setObjectName("SectionTitle")
-        hint = QLabel("Follow the main steps from import to PNG export.")
+        hint = QLabel("Choose any editing tool for the result you need.")
         hint.setWordWrap(True)
         hint.setObjectName("MutedText")
 
-        def add_step(
-            number: str,
+        def add_tool(
+            mark: str,
             name: str,
-            status: str,
-            status_object: str,
-            active: bool = False,
+            description: str,
         ) -> None:
             step = QFrame()
-            step.setObjectName("WorkflowStepActive" if active else "WorkflowStep")
+            step.setObjectName("ToolCard")
             step_layout = QHBoxLayout(step)
             step_layout.setContentsMargins(14, 12, 14, 12)
             step_layout.setSpacing(12)
 
-            number_badge = QLabel(number)
-            number_badge.setObjectName("WorkflowNumberActive" if active else "WorkflowNumber")
-            number_badge.setFixedSize(34, 34)
+            tool_badge = QLabel(mark)
+            tool_badge.setObjectName("ToolMark")
+            tool_badge.setFixedSize(34, 34)
 
             text_column = QVBoxLayout()
             text_column.setSpacing(2)
             name_label = QLabel(name)
-            name_label.setObjectName("WorkflowStepTitle")
-            status_label = QLabel(status)
-            status_label.setObjectName(status_object)
+            name_label.setObjectName("ToolTitle")
+            description_label = QLabel(description)
+            description_label.setObjectName("ToolDescription")
+            description_label.setWordWrap(True)
             text_column.addWidget(name_label)
-            text_column.addWidget(status_label)
+            text_column.addWidget(description_label)
 
-            step_layout.addWidget(number_badge)
+            step_layout.addWidget(tool_badge)
             step_layout.addLayout(text_column, 1)
             layout.addWidget(step)
 
 
         layout.addWidget(title)
         layout.addWidget(hint)
-        add_step("1", "Import", "Ready", "StatusReady", active=True)
-        add_step("2", "Background Removal", "Waiting", "StatusWaiting")
-        add_step("3", "Crop / Subject", "Waiting", "StatusWaiting")
-        add_step("4", "ID Photo", "Waiting", "StatusWaiting")
-        add_step("5", "Export", "Blocked", "StatusBlocked")
+        add_tool("IMG", "Import", "Load a source image.")
+        add_tool("BG", "Background", "Remove, replace, or position a subject.")
+        add_tool("SUB", "Subject", "Detect or refine the main subject.")
+        add_tool("ID", "ID Photo", "Crop to preset or custom photo sizes.")
+        add_tool("PNG", "Export", "Save the current edited result.")
         layout.addSpacing(4)
         layout.addWidget(self.drop_button)
         layout.addSpacing(8)
@@ -1810,6 +2061,45 @@ class MainWindow(QMainWindow):
             row.addLayout(text_column, 1)
             return row_frame
 
+        def make_background_image_row() -> QFrame:
+            row_frame = QFrame()
+            row_frame.setObjectName("InspectorFormRow")
+            field = QVBoxLayout(row_frame)
+            field.setContentsMargins(0, 0, 0, 0)
+            field.setSpacing(6)
+            field.addWidget(make_form_label("Background image"))
+            self.replacement_image_value_label.setMinimumWidth(0)
+            self.replacement_image_value_label.setSizePolicy(
+                QSizePolicy.Policy.Ignored,
+                QSizePolicy.Policy.Preferred,
+            )
+            field.addWidget(self.replacement_image_value_label)
+
+            button_row = QHBoxLayout()
+            button_row.setContentsMargins(0, 0, 0, 0)
+            button_row.setSpacing(8)
+            button_row.addWidget(self.replacement_image_button, 1)
+            button_row.addWidget(self.replacement_image_clear_button)
+            field.addLayout(button_row)
+            return row_frame
+
+        def make_subject_position_row() -> QFrame:
+            row_frame = QFrame()
+            row_frame.setObjectName("InspectorFormRow")
+            field = QVBoxLayout(row_frame)
+            field.setContentsMargins(0, 0, 0, 0)
+            field.setSpacing(6)
+            field.addWidget(make_form_label("Subject position"))
+
+            position_row = QHBoxLayout()
+            position_row.setContentsMargins(0, 0, 0, 0)
+            position_row.setSpacing(8)
+            position_row.addWidget(self.subject_position_x_input)
+            position_row.addWidget(self.subject_position_y_input)
+            field.addLayout(position_row)
+            field.addWidget(self.subject_position_center_button)
+            return row_frame
+
         def make_slider_field(
             label_text: str,
             slider: QSlider,
@@ -1909,6 +2199,8 @@ class MainWindow(QMainWindow):
                 self.replacement_color_value_label,
             )
         )
+        background_layout.addWidget(make_background_image_row())
+        background_layout.addWidget(make_subject_position_row())
         self.process_button.setSizePolicy(
             QSizePolicy.Policy.Expanding,
             QSizePolicy.Policy.Fixed,
@@ -2045,6 +2337,8 @@ class MainWindow(QMainWindow):
         self.crop_applied = False
         self.subject_mask = None
         self.photo_subject_mask = None
+        self.subject_background_position = None
+        self.subject_background_result_mode = None
         self.original_canvas.set_pick_enabled(False)
         self.original_canvas.set_crop_enabled(False)
         self.original_canvas.set_subject_enabled(False)
@@ -2090,6 +2384,20 @@ class MainWindow(QMainWindow):
             self.apply_photo_background()
             return
         if self.subject_mask is not None:
+            if self.output_mode == OUTPUT_IMAGE:
+                self.apply_subject_selection(
+                    output_mode=OUTPUT_IMAGE,
+                    replacement_image=self.replacement_image,
+                    result_mode="Subject mask background image",
+                    applying_message=(
+                        "Applying subject background image...\n"
+                        "Using the selected background image."
+                    ),
+                    status_message="Replacing background with selected image",
+                    done_status="Subject background image applied",
+                )
+                return
+
             self.apply_subject_selection(
                 output_mode=OUTPUT_SOLID,
                 replacement_color=self.background_color,
@@ -2103,6 +2411,10 @@ class MainWindow(QMainWindow):
                 ),
                 done_status="Subject background applied",
             )
+            return
+
+        if self.output_mode == OUTPUT_IMAGE and self.replacement_image is not None:
+            self._apply_auto_subject_image_background()
             return
 
         self.process_button.setEnabled(False)
@@ -2121,6 +2433,7 @@ class MainWindow(QMainWindow):
                 neutral_chroma_threshold=DEFAULT_NEUTRAL_CHROMA_THRESHOLD,
                 output_mode=self.output_mode,
                 replacement_color=self.replacement_color,
+                replacement_image=self.replacement_image,
             )
             self.processed_result_source = "background"
         except Exception as exc:  # noqa: BLE001
@@ -2144,6 +2457,51 @@ class MainWindow(QMainWindow):
         self._refresh_process_button()
         self.export_button.setEnabled(True)
         self._update_status(f"Background applied in {elapsed:.2f}s")
+
+    def _apply_auto_subject_image_background(self) -> None:
+        if self.original_image is None or self.replacement_image is None:
+            return
+
+        self.process_button.setEnabled(False)
+        self.subject_select_button.setEnabled(False)
+        self.subject_refine_button.setEnabled(False)
+        self.subject_apply_button.setEnabled(False)
+        self.export_button.setEnabled(False)
+        self.process_button.setText("Detecting...")
+        self.result_meta_label.setText(
+            "Detecting subject...\nPlacing it on the selected background image."
+        )
+        self._update_status("Detecting subject for background image")
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        QApplication.processEvents()
+
+        try:
+            subject_mask = detect_subject_mask(self.original_image)
+        except Exception as exc:  # noqa: BLE001
+            if QApplication.overrideCursor() is not None:
+                QApplication.restoreOverrideCursor()
+            self.process_button.setText("Apply Background")
+            self.subject_select_button.setEnabled(self.original_image is not None)
+            self._refresh_process_button()
+            self._refresh_export_button()
+            self._show_error("Could not detect subject", str(exc))
+            return
+        finally:
+            if QApplication.overrideCursor() is not None:
+                QApplication.restoreOverrideCursor()
+
+        self._set_subject_mask(subject_mask, invalidate_result=False)
+        self.apply_subject_selection(
+            output_mode=OUTPUT_IMAGE,
+            replacement_image=self.replacement_image,
+            result_mode="Auto subject background image",
+            applying_message=(
+                "Applying background image...\n"
+                "Using the automatically detected subject."
+            ),
+            status_message="Replacing background with selected image",
+            done_status="Background image applied",
+        )
 
     def export_png(self) -> None:
         export_image = self._export_image()
@@ -2427,17 +2785,27 @@ class MainWindow(QMainWindow):
         start = time.perf_counter()
         try:
             if photo_mask is not None:
-                result = extract_subject_from_mask(
-                    photo_image,
-                    photo_mask,
-                    output_mode=OUTPUT_SOLID,
-                    replacement_color=self.background_color,
-                )
-                result_mode = "ID photo subject background"
-                output_text = self._output_parameter_text(
-                    OUTPUT_SOLID,
-                    self.background_color,
-                )
+                if self.output_mode == OUTPUT_IMAGE:
+                    result = extract_subject_from_mask(
+                        photo_image,
+                        photo_mask,
+                        output_mode=OUTPUT_IMAGE,
+                        replacement_image=self.replacement_image,
+                    )
+                    result_mode = "ID photo subject background image"
+                    output_text = self._output_parameter_text(OUTPUT_IMAGE)
+                else:
+                    result = extract_subject_from_mask(
+                        photo_image,
+                        photo_mask,
+                        output_mode=OUTPUT_SOLID,
+                        replacement_color=self.background_color,
+                    )
+                    result_mode = "ID photo subject background"
+                    output_text = self._output_parameter_text(
+                        OUTPUT_SOLID,
+                        self.background_color,
+                    )
                 next_photo_mask = photo_mask.copy()
             else:
                 result = remove_background(
@@ -2449,6 +2817,7 @@ class MainWindow(QMainWindow):
                     neutral_chroma_threshold=DEFAULT_NEUTRAL_CHROMA_THRESHOLD,
                     output_mode=self.output_mode,
                     replacement_color=self.replacement_color,
+                    replacement_image=self.replacement_image,
                 )
                 result_mode = f"ID photo {self.mode_combo.currentText()}"
                 output_text = self._output_parameter_text()
@@ -2626,6 +2995,7 @@ class MainWindow(QMainWindow):
         *,
         output_mode: str | None = None,
         replacement_color: tuple[int, int, int] | None = None,
+        replacement_image: Image.Image | None = None,
         result_mode: str = "Auto subject mask",
         applying_message: str = "Applying subject mask...\nGenerating the preview.",
         status_message: str = "Extracting selected subject",
@@ -2648,6 +3018,17 @@ class MainWindow(QMainWindow):
         active_replacement_color = (
             self.replacement_color if replacement_color is None else replacement_color
         )
+        active_replacement_image = (
+            self.replacement_image if replacement_image is None else replacement_image
+        )
+        use_replacement_canvas = (
+            active_output_mode == OUTPUT_IMAGE and active_replacement_image is not None
+        )
+        subject_position = (
+            self._current_subject_background_position(active_replacement_image)
+            if use_replacement_canvas
+            else None
+        )
         self.subject_apply_button.setEnabled(False)
         self.process_button.setEnabled(False)
         self.export_button.setEnabled(False)
@@ -2665,6 +3046,9 @@ class MainWindow(QMainWindow):
                 self.subject_mask,
                 output_mode=active_output_mode,
                 replacement_color=active_replacement_color,
+                replacement_image=active_replacement_image,
+                subject_position=subject_position,
+                use_replacement_canvas=use_replacement_canvas,
             )
             self.processed_result_source = "subject"
         except Exception as exc:  # noqa: BLE001
@@ -2681,21 +3065,36 @@ class MainWindow(QMainWindow):
                 QApplication.restoreOverrideCursor()
 
         elapsed = time.perf_counter() - start
-        self._set_processed_preview(self.processed_result.image)
+        if subject_position is not None:
+            self.subject_background_position = subject_position
+        if use_replacement_canvas and subject_position is not None:
+            self.subject_background_result_mode = result_mode
+            self._set_subject_background_preview(subject_position)
+        else:
+            self.subject_background_result_mode = None
+            self._set_processed_preview(self.processed_result.image)
         if active_output_mode == OUTPUT_TRANSPARENT:
             self._select_result_preview_background("dark")
-        self.result_meta_label.setText(
-            f"Background pixels: {self.processed_result.removed_pixels:,}\n"
-            f"Mode: {result_mode}\n"
-            f"Subject pixels: {self._subject_foreground_pixels():,}\n"
+        result_lines = [
+            f"Background pixels: {self.processed_result.removed_pixels:,}",
+            f"Mode: {result_mode}",
+            f"Subject pixels: {self._subject_foreground_pixels():,}",
+        ]
+        if subject_position is not None:
+            result_lines.append(
+                f"Subject position: X {subject_position[0]}px, Y {subject_position[1]}px"
+            )
+        result_lines.append(
             "Output: "
             f"{self._output_parameter_text(active_output_mode, active_replacement_color)}"
         )
+        self.result_meta_label.setText("\n".join(result_lines))
         self.subject_apply_button.setText("Apply Subject")
         self.process_button.setText("Apply Background")
         self.subject_apply_button.setEnabled(True)
         self._refresh_process_button()
         self._refresh_mode_controls()
+        self._refresh_subject_position_controls()
         self.export_button.setEnabled(True)
         self._update_status(f"{done_status} in {elapsed:.2f}s")
 
@@ -2778,7 +3177,59 @@ class MainWindow(QMainWindow):
     def set_output_mode(self, _index: int | None = None) -> None:
         self.output_mode = self.output_mode_combo.currentData()
         self._refresh_output_controls()
-        self._invalidate_result("Output mode changed. Process the image again.")
+        self._refresh_mode_controls()
+        self._invalidate_background_result(
+            "Output mode changed. Process the image again."
+        )
+
+    def set_subject_background_x(self, value: int) -> None:
+        if self._updating_subject_position_controls:
+            return
+
+        position = self._current_subject_background_position()
+        if position is None:
+            return
+        self._set_subject_background_position(
+            (int(value), position[1]),
+            commit_result=True,
+        )
+
+    def set_subject_background_y(self, value: int) -> None:
+        if self._updating_subject_position_controls:
+            return
+
+        position = self._current_subject_background_position()
+        if position is None:
+            return
+        self._set_subject_background_position(
+            (position[0], int(value)),
+            commit_result=True,
+        )
+
+    def center_subject_on_background(self) -> None:
+        position = self._default_subject_background_position()
+        if position is None:
+            return
+        self._set_subject_background_position(position, commit_result=True)
+        self._update_status("Subject centered on background image")
+
+    def set_subject_background_position_from_canvas(
+        self,
+        left: int,
+        top: int,
+    ) -> None:
+        self._set_subject_background_position(
+            (left, top),
+            commit_result=False,
+            status_text="Drag subject on the background image",
+        )
+
+    def finish_subject_background_position_drag(self, left: int, top: int) -> None:
+        self._set_subject_background_position(
+            (left, top),
+            commit_result=True,
+            status_text=f"Subject position set to X {left}px, Y {top}px",
+        )
 
     def set_subject_brush_mode(self, _index: int | None = None) -> None:
         value = self.subject_brush_mode_combo.currentData()
@@ -2800,6 +3251,47 @@ class MainWindow(QMainWindow):
         self._set_replacement_color(color, invalidate_result=True)
         if self.output_mode != OUTPUT_SOLID:
             self._select_output_mode(OUTPUT_SOLID)
+
+    def choose_replacement_image(self) -> None:
+        if self._is_subject_detection_running():
+            self._show_error(
+                "Subject detection is running",
+                "Wait for detection to finish before choosing a background image.",
+            )
+            return
+
+        file_name, _ = QFileDialog.getOpenFileName(
+            self,
+            "Choose Background Image",
+            "",
+            "Images (*.png *.jpg *.jpeg)",
+        )
+        if not file_name:
+            return
+
+        path = Path(file_name)
+        try:
+            image = load_image(path)
+        except Exception as exc:  # noqa: BLE001
+            self._show_error("Could not choose background image", str(exc))
+            return
+
+        self._set_replacement_image(
+            path,
+            image,
+            invalidate_result=self.output_mode == OUTPUT_IMAGE,
+        )
+        if self.output_mode != OUTPUT_IMAGE:
+            self._select_output_mode(OUTPUT_IMAGE)
+        self._update_status(f"Selected background image: {path.name}")
+
+    def clear_replacement_image(self) -> None:
+        self._set_replacement_image(
+            None,
+            None,
+            invalidate_result=self.output_mode == OUTPUT_IMAGE,
+        )
+        self._update_status("Background image cleared")
 
     def _choose_rgb_color(
         self,
@@ -2846,9 +3338,86 @@ class MainWindow(QMainWindow):
     ) -> None:
         if not keep_photo_mask:
             self.photo_subject_mask = None
+        self.subject_background_result_mode = None
         self.processed_canvas.set_pixmap(self._pil_to_pixmap(image))
         self._set_preview_size_badge(self.processed_size_badge, image)
         self._reset_photo_crop_selection()
+
+    def _set_subject_background_preview(
+        self,
+        position: tuple[int, int],
+    ) -> None:
+        if (
+            self.original_image is None
+            or self.subject_mask is None
+            or self.replacement_image is None
+        ):
+            if self.processed_result is not None:
+                self._set_processed_preview(self.processed_result.image)
+            return
+
+        try:
+            subject_layer, _bounds = subject_layer_from_mask(
+                self.original_image,
+                self.subject_mask,
+            )
+        except ValueError:
+            if self.processed_result is not None:
+                self._set_processed_preview(self.processed_result.image)
+            return
+
+        self.photo_subject_mask = None
+        self._reset_photo_crop_selection()
+        self.processed_canvas.set_subject_position_overlay(
+            self._pil_to_pixmap(self.replacement_image),
+            self._pil_to_pixmap(subject_layer),
+            position,
+        )
+        self._set_preview_size_badge(self.processed_size_badge, self.replacement_image)
+
+    def _compose_current_subject_background_result(self) -> ProcessResult | None:
+        if (
+            self.processed_result_source != "subject"
+            or self.original_image is None
+            or self.subject_mask is None
+            or self.replacement_image is None
+            or self.output_mode != OUTPUT_IMAGE
+        ):
+            return None
+
+        position = self._current_subject_background_position()
+        if position is None:
+            return None
+
+        try:
+            return extract_subject_from_mask(
+                self.original_image,
+                self.subject_mask,
+                output_mode=OUTPUT_IMAGE,
+                replacement_image=self.replacement_image,
+                subject_position=position,
+                use_replacement_canvas=True,
+            )
+        except ValueError:
+            return None
+
+    def _update_subject_background_result_meta(self) -> None:
+        if self.subject_mask is None:
+            return
+
+        position = self._current_subject_background_position()
+        result_mode = self.subject_background_result_mode or "Subject mask background image"
+        result = self.processed_result
+        removed_pixels = result.removed_pixels if result is not None else 0
+        lines = [
+            f"Background pixels: {removed_pixels:,}",
+            f"Mode: {result_mode}",
+            f"Subject pixels: {self._subject_foreground_pixels():,}",
+        ]
+        if position is not None:
+            lines.append(f"Subject position: X {position[0]}px, Y {position[1]}px")
+        lines.append(f"Output: {self._output_parameter_text(OUTPUT_IMAGE)}")
+        self.result_meta_label.setText("\n".join(lines))
 
     @staticmethod
     def _set_preview_size_badge(label: QLabel, image: Image.Image | None) -> None:
@@ -3052,6 +3621,8 @@ class MainWindow(QMainWindow):
         invalidate_result: bool,
     ) -> None:
         self.subject_mask = mask.convert("L").copy()
+        self.subject_background_position = None
+        self.subject_background_result_mode = None
         self.original_canvas.set_subject_mask(self.subject_mask)
         self.subject_select_button.setText("Detect Again")
         self.subject_select_button.setEnabled(self.original_image is not None)
@@ -3062,6 +3633,7 @@ class MainWindow(QMainWindow):
         self.subject_clear_button.setEnabled(True)
         self._refresh_process_button()
         self._refresh_mode_controls()
+        self._refresh_subject_position_controls()
 
         if invalidate_result and self.processed_result_source == "subject":
             self._discard_result("Subject mask changed. Apply it again.")
@@ -3073,6 +3645,8 @@ class MainWindow(QMainWindow):
 
     def _clear_subject_mask(self, discard_result: bool) -> None:
         self.subject_mask = None
+        self.subject_background_position = None
+        self.subject_background_result_mode = None
         self.original_canvas.set_subject_enabled(False)
         self.original_canvas.clear_subject_selection()
         has_image = self.original_image is not None
@@ -3086,6 +3660,7 @@ class MainWindow(QMainWindow):
         self.subject_clear_button.setEnabled(False)
         self._refresh_process_button()
         self._refresh_mode_controls()
+        self._refresh_subject_position_controls()
 
         if has_image:
             self.subject_meta_label.setText(
@@ -3111,6 +3686,7 @@ class MainWindow(QMainWindow):
         self.processed_result = None
         self.processed_result_source = None
         self.photo_subject_mask = None
+        self.subject_background_result_mode = None
         self.processed_canvas.set_pixmap(None)
         self._set_preview_size_badge(self.processed_size_badge, None)
         self.result_meta_label.setText(message)
@@ -3124,9 +3700,16 @@ class MainWindow(QMainWindow):
         self.process_button.setEnabled(
             self.original_image is not None
             and not self._is_subject_detection_running()
+            and (
+                self.output_mode != OUTPUT_IMAGE
+                or self.replacement_image is not None
+            )
         )
 
     def _export_image(self) -> Image.Image | None:
+        live_subject_background = self._compose_current_subject_background_result()
+        if live_subject_background is not None:
+            return live_subject_background.image
         if self.processed_result is not None:
             return self.processed_result.image
         if self.crop_applied and self.original_image is not None:
@@ -3191,6 +3774,29 @@ class MainWindow(QMainWindow):
         if invalidate_result:
             self._invalidate_result("Replacement color changed. Process the image again.")
 
+    def _set_replacement_image(
+        self,
+        path: Path | None,
+        image: Image.Image | None,
+        invalidate_result: bool,
+    ) -> None:
+        self.replacement_image_path = path
+        self.replacement_image = (
+            image.convert("RGBA").copy() if image is not None else None
+        )
+        self.subject_background_position = None
+        self.subject_background_result_mode = None
+        self._update_replacement_image_display()
+
+        if invalidate_result:
+            self._invalidate_background_result(
+                "Background image changed. Process the image again."
+            )
+
+        self._refresh_output_controls()
+        self._refresh_subject_position_controls()
+        self._refresh_process_button()
+
     def _invalidate_result(self, message: str) -> None:
         if self.processed_result is not None:
             self._discard_result(message)
@@ -3233,6 +3839,20 @@ class MainWindow(QMainWindow):
             "}"
         )
 
+    def _update_replacement_image_display(self) -> None:
+        if self.replacement_image is None:
+            self.replacement_image_value_label.setText("No image selected")
+            return
+
+        name = (
+            self.replacement_image_path.name
+            if self.replacement_image_path is not None
+            else "Background image"
+        )
+        self.replacement_image_value_label.setText(
+            f"{name}\n{self.replacement_image.width} x {self.replacement_image.height}px"
+        )
+
     def _update_tolerance_display(self) -> None:
         self.tolerance_value_label.setText(str(self.tolerance))
 
@@ -3249,9 +3869,14 @@ class MainWindow(QMainWindow):
             self.color_swatch.setToolTip(
                 "Click to choose the replacement color for the detected subject"
             )
-            self.mode_help_label.setText(
-                "Subject result is active. Apply Background uses the subject mask and fills the background with this color. Preview bg only affects transparent preview."
-            )
+            if self.output_mode == OUTPUT_IMAGE:
+                self.mode_help_label.setText(
+                    "Subject result is active. Apply Background uses the subject mask and fills the background with the selected image."
+                )
+            else:
+                self.mode_help_label.setText(
+                    "Subject result is active. Apply Background uses the subject mask and fills the background with this color. Preview bg only affects transparent preview."
+                )
         elif color_mode:
             self.color_label.setText("Target color")
             self.color_swatch.setToolTip("Click to choose the target background color")
@@ -3267,8 +3892,232 @@ class MainWindow(QMainWindow):
         self._refresh_process_button()
 
     def _refresh_output_controls(self) -> None:
-        self.replacement_color_swatch.set_click_enabled(True)
-        self.replacement_color_value_label.setEnabled(True)
+        solid_mode = self.output_mode == OUTPUT_SOLID
+        image_mode = self.output_mode == OUTPUT_IMAGE
+        self.replacement_color_swatch.set_click_enabled(solid_mode)
+        self.replacement_color_value_label.setEnabled(solid_mode)
+        self.replacement_image_button.setEnabled(image_mode)
+        self.replacement_image_clear_button.setEnabled(
+            image_mode and self.replacement_image is not None
+        )
+        self.replacement_image_value_label.setEnabled(image_mode)
+        self._refresh_subject_position_controls()
+        self._refresh_process_button()
+
+    def _refresh_subject_position_controls(self) -> None:
+        enabled = self._can_position_subject_on_image_background()
+        subject_size = self._current_subject_background_subject_size()
+        background_size = (
+            self.replacement_image.size if self.replacement_image is not None else None
+        )
+        position = self._current_subject_background_position() if enabled else None
+        enabled = (
+            enabled
+            and subject_size is not None
+            and background_size is not None
+            and position is not None
+        )
+
+        self._updating_subject_position_controls = True
+        try:
+            if enabled and subject_size is not None and background_size is not None:
+                x_min, x_max, y_min, y_max = self._subject_position_limits(
+                    subject_size,
+                    background_size,
+                )
+                self.subject_position_x_input.setRange(x_min, x_max)
+                self.subject_position_y_input.setRange(y_min, y_max)
+                self.subject_position_x_input.setValue(position[0])
+                self.subject_position_y_input.setValue(position[1])
+            else:
+                self.subject_position_x_input.setRange(-100000, 100000)
+                self.subject_position_y_input.setRange(-100000, 100000)
+                self.subject_position_x_input.setValue(0)
+                self.subject_position_y_input.setValue(0)
+        finally:
+            self._updating_subject_position_controls = False
+
+        self.subject_position_x_input.setEnabled(enabled)
+        self.subject_position_y_input.setEnabled(enabled)
+        self.subject_position_center_button.setEnabled(enabled)
+
+    def _can_position_subject_on_image_background(self) -> bool:
+        return (
+            self.output_mode == OUTPUT_IMAGE
+            and self.original_image is not None
+            and self.subject_mask is not None
+            and self.replacement_image is not None
+            and self.processed_result_source != "photo"
+            and not self._is_subject_detection_running()
+        )
+
+    def _set_subject_background_position(
+        self,
+        position: tuple[int, int],
+        *,
+        commit_result: bool = False,
+        status_text: str | None = None,
+    ) -> None:
+        clamped_position = self._clamp_subject_background_position(position)
+        if clamped_position is None:
+            return
+
+        self.subject_background_position = clamped_position
+        self.processed_canvas.set_subject_position(clamped_position)
+        self._refresh_subject_position_controls()
+        if commit_result:
+            result = self._compose_current_subject_background_result()
+            if result is not None:
+                self.processed_result = result
+                self.processed_result_source = "subject"
+        if self.processed_result_source == "subject":
+            self._update_subject_background_result_meta()
+        self._refresh_process_button()
+        if commit_result:
+            self._refresh_export_button()
+        if status_text is None:
+            status_text = (
+                f"Subject position set to X {clamped_position[0]}px, "
+                f"Y {clamped_position[1]}px"
+            )
+        self._update_status(status_text)
+
+    def _current_subject_background_position(
+        self,
+        background_image: Image.Image | None = None,
+    ) -> tuple[int, int] | None:
+        if self.original_image is None or self.subject_mask is None:
+            return None
+
+        active_background = (
+            self.replacement_image if background_image is None else background_image
+        )
+        if active_background is None:
+            return None
+
+        subject_size = self._subject_background_subject_size(
+            self.original_image,
+            self.subject_mask,
+        )
+        if subject_size is None:
+            return None
+
+        background_size = active_background.size
+        if self.subject_background_position is None:
+            position = self._default_subject_background_position(active_background)
+        else:
+            position = self.subject_background_position
+        if position is None:
+            return None
+        return self._clamp_subject_position(position, subject_size, background_size)
+
+    def _default_subject_background_position(
+        self,
+        background_image: Image.Image | None = None,
+    ) -> tuple[int, int] | None:
+        if self.original_image is None or self.subject_mask is None:
+            return None
+
+        active_background = (
+            self.replacement_image if background_image is None else background_image
+        )
+        if active_background is None:
+            return None
+
+        bounds = subject_bounding_box(self.subject_mask, self.original_image.size)
+        if bounds is None:
+            return None
+
+        left, top, right, bottom = bounds
+        subject_size = (right - left, bottom - top)
+        if active_background.size == self.original_image.size:
+            default_position = (left, top)
+        else:
+            subject_width, subject_height = subject_size
+            background_width, background_height = active_background.size
+            default_position = (
+                (background_width - subject_width) // 2,
+                (background_height - subject_height) // 2,
+            )
+
+        return self._clamp_subject_position(
+            default_position,
+            subject_size,
+            active_background.size,
+        )
+
+    def _clamp_subject_background_position(
+        self,
+        position: tuple[int, int],
+    ) -> tuple[int, int] | None:
+        if self.original_image is None or self.subject_mask is None:
+            return None
+        if self.replacement_image is None:
+            return None
+
+        subject_size = self._subject_background_subject_size(
+            self.original_image,
+            self.subject_mask,
+        )
+        if subject_size is None:
+            return None
+        return self._clamp_subject_position(
+            position,
+            subject_size,
+            self.replacement_image.size,
+        )
+
+    def _current_subject_background_subject_size(self) -> tuple[int, int] | None:
+        if self.original_image is None or self.subject_mask is None:
+            return None
+        return self._subject_background_subject_size(
+            self.original_image,
+            self.subject_mask,
+        )
+
+    @staticmethod
+    def _subject_background_subject_size(
+        image: Image.Image,
+        mask: Image.Image,
+    ) -> tuple[int, int] | None:
+        bounds = subject_bounding_box(mask, image.size)
+        if bounds is None:
+            return None
+        left, top, right, bottom = bounds
+        return (right - left, bottom - top)
+
+    @staticmethod
+    def _subject_position_limits(
+        subject_size: tuple[int, int],
+        background_size: tuple[int, int],
+    ) -> tuple[int, int, int, int]:
+        subject_width, subject_height = subject_size
+        background_width, background_height = background_size
+        x_delta = background_width - subject_width
+        y_delta = background_height - subject_height
+        return (
+            min(0, x_delta),
+            max(0, x_delta),
+            min(0, y_delta),
+            max(0, y_delta),
+        )
+
+    @classmethod
+    def _clamp_subject_position(
+        cls,
+        position: tuple[int, int],
+        subject_size: tuple[int, int],
+        background_size: tuple[int, int],
+    ) -> tuple[int, int]:
+        x_min, x_max, y_min, y_max = cls._subject_position_limits(
+            subject_size,
+            background_size,
+        )
+        left, top = (int(value) for value in position)
+        return (
+            max(x_min, min(x_max, left)),
+            max(y_min, min(y_max, top)),
+        )
 
     def _select_background_mode(self, mode: str) -> None:
         index = self.mode_combo.findData(mode)
@@ -3315,6 +4164,10 @@ class MainWindow(QMainWindow):
         active_replacement_color = (
             self.replacement_color if replacement_color is None else replacement_color
         )
+        if active_output_mode == OUTPUT_IMAGE:
+            if self.replacement_image_path is not None:
+                return f"Image background: {self.replacement_image_path.name}"
+            return "Image background"
         if active_output_mode == OUTPUT_SOLID:
             return f"Solid {self._color_to_hex(active_replacement_color)}"
         return "Transparent PNG with alpha"

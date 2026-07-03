@@ -8,12 +8,14 @@ from PIL import Image, ImageDraw
 os.environ.setdefault("IMAGEPRO_DISABLE_REMBG", "1")
 
 from image_processor import (
+    OUTPUT_IMAGE,
     OUTPUT_SOLID,
     crop_image,
     detect_subject_mask,
     extract_subject,
     extract_subject_from_mask,
     paint_subject_mask,
+    remove_background,
     _refine_local_model_mask,
 )
 
@@ -69,6 +71,49 @@ class ExtractSubjectTests(unittest.TestCase):
         self.assertEqual(result.image.getpixel((0, 0)), (10, 20, 30, 255))
         self.assertEqual(result.image.getpixel((3, 3)), (255, 0, 0, 255))
 
+    def test_extract_subject_replaces_background_with_image(self) -> None:
+        image = Image.new("RGBA", (4, 4), (255, 0, 0, 255))
+        mask = Image.new("L", (4, 4), 0)
+        mask.putpixel((2, 2), 255)
+        background = Image.new("RGBA", (4, 4), (10, 20, 30, 255))
+        background.putpixel((0, 0), (40, 50, 60, 255))
+
+        result = extract_subject_from_mask(
+            image,
+            mask,
+            output_mode=OUTPUT_IMAGE,
+            replacement_image=background,
+        )
+
+        self.assertEqual(result.image.getpixel((0, 0)), (40, 50, 60, 255))
+        self.assertEqual(result.image.getpixel((2, 2)), (255, 0, 0, 255))
+
+    def test_extract_subject_can_use_background_image_as_canvas(self) -> None:
+        image = Image.new("RGBA", (5, 5), (255, 255, 255, 255))
+        for y in range(1, 3):
+            for x in range(1, 3):
+                image.putpixel((x, y), (255, 0, 0, 255))
+        mask = Image.new("L", (5, 5), 0)
+        for y in range(1, 3):
+            for x in range(1, 3):
+                mask.putpixel((x, y), 255)
+        background = Image.new("RGBA", (8, 6), (10, 20, 30, 255))
+        background.putpixel((0, 0), (40, 50, 60, 255))
+
+        result = extract_subject_from_mask(
+            image,
+            mask,
+            output_mode=OUTPUT_IMAGE,
+            replacement_image=background,
+            subject_position=(5, 3),
+            use_replacement_canvas=True,
+        )
+
+        self.assertEqual(result.image.size, (8, 6))
+        self.assertEqual(result.image.getpixel((0, 0)), (40, 50, 60, 255))
+        self.assertEqual(result.image.getpixel((5, 3)), (255, 0, 0, 255))
+        self.assertEqual(result.image.getpixel((4, 2)), (10, 20, 30, 255))
+
     def test_extract_subject_rejects_empty_selection(self) -> None:
         image = Image.new("RGBA", (6, 6), "white")
 
@@ -83,6 +128,24 @@ class ExtractSubjectTests(unittest.TestCase):
         result = extract_subject_from_mask(image, mask)
 
         self.assertEqual(result.image.getpixel((0, 0))[3], 0)
+        self.assertEqual(result.image.getpixel((2, 2)), (255, 0, 0, 255))
+
+    def test_remove_background_replaces_detected_pixels_with_image(self) -> None:
+        image = Image.new("RGBA", (4, 4), (0, 0, 255, 255))
+        image.putpixel((2, 2), (255, 0, 0, 255))
+        background = Image.new("RGBA", (4, 4), (10, 20, 30, 255))
+        background.putpixel((0, 0), (40, 50, 60, 255))
+
+        result = remove_background(
+            image,
+            background_color=(0, 0, 255),
+            tolerance=0,
+            output_mode=OUTPUT_IMAGE,
+            replacement_image=background,
+        )
+
+        self.assertEqual(result.removed_pixels, 15)
+        self.assertEqual(result.image.getpixel((0, 0)), (40, 50, 60, 255))
         self.assertEqual(result.image.getpixel((2, 2)), (255, 0, 0, 255))
 
     def test_detect_subject_mask_finds_center_object(self) -> None:

@@ -4,6 +4,7 @@ import os
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from PIL import Image
 
@@ -12,9 +13,9 @@ os.environ.setdefault("IMAGEPRO_DISABLE_REMBG", "1")
 
 from PySide6.QtCore import QEvent, QPoint, QPointF, Qt  # noqa: E402
 from PySide6.QtGui import QMouseEvent  # noqa: E402
-from PySide6.QtWidgets import QApplication  # noqa: E402
+from PySide6.QtWidgets import QApplication, QFrame, QLabel  # noqa: E402
 
-from image_processor import ProcessResult  # noqa: E402
+from image_processor import OUTPUT_IMAGE, ProcessResult  # noqa: E402
 from ui.main_window import MainWindow  # noqa: E402
 
 
@@ -59,6 +60,25 @@ class MainWindowCropExportTests(unittest.TestCase):
             buttons,
             Qt.KeyboardModifier.NoModifier,
         )
+
+    def test_header_and_sidebar_use_general_editing_language(self) -> None:
+        label_texts = {
+            label.text()
+            for label in self.window.findChildren(QLabel)
+            if label.text()
+        }
+        tool_cards = [
+            frame
+            for frame in self.window.findChildren(QFrame)
+            if frame.objectName() == "ToolCard"
+        ]
+
+        self.assertEqual(self.window.windowTitle(), "Image Editor")
+        self.assertIn("Image Editor", label_texts)
+        self.assertIn("Tools", label_texts)
+        self.assertNotIn("Image Background Cleaner", label_texts)
+        self.assertNotIn("Workflow", label_texts)
+        self.assertEqual(len(tool_cards), 5)
 
     def test_cropped_image_can_be_exported_without_background_processing(self) -> None:
         image = Image.new("RGBA", (8, 6), "white")
@@ -179,6 +199,169 @@ class MainWindowCropExportTests(unittest.TestCase):
         self.assertTrue(self.window.process_button.isEnabled())
         self.assertNotIn("fills the background", self.window.mode_help_label.text())
 
+    def test_apply_background_uses_selected_image_for_subject_mask(self) -> None:
+        image = Image.new("RGBA", (8, 8), "white")
+        image.putpixel((4, 4), (255, 0, 0, 255))
+        mask = Image.new("L", (8, 8), 0)
+        for y in range(2, 7):
+            for x in range(2, 7):
+                mask.putpixel((x, y), 255)
+        background = Image.new("RGBA", (8, 8), (10, 20, 30, 255))
+        background.putpixel((0, 0), (40, 50, 60, 255))
+        self.window.loaded_image = image.copy()
+        self.window.original_image = image.copy()
+        self.window.subject_mask = mask
+        self.window._set_replacement_image(Path("studio.png"), background, False)
+        self.window._select_output_mode(OUTPUT_IMAGE)
+
+        self.window.process_current_image()
+        export_image = self.window._export_image()
+
+        self.assertEqual(self.window.processed_result_source, "subject")
+        self.assertIsNotNone(export_image)
+        self.assertEqual(export_image.getpixel((0, 0)), (40, 50, 60, 255))
+        self.assertEqual(export_image.getpixel((4, 4)), (255, 0, 0, 255))
+        self.assertIn(
+            "Subject mask background image",
+            self.window.result_meta_label.text(),
+        )
+        self.assertIn(
+            "Image background: studio.png",
+            self.window.result_meta_label.text(),
+        )
+
+    def test_subject_image_background_position_moves_subject_on_canvas(self) -> None:
+        image = Image.new("RGBA", (5, 5), "white")
+        for y in range(1, 3):
+            for x in range(1, 3):
+                image.putpixel((x, y), (255, 0, 0, 255))
+        mask = Image.new("L", (5, 5), 0)
+        for y in range(1, 3):
+            for x in range(1, 3):
+                mask.putpixel((x, y), 255)
+        background = Image.new("RGBA", (8, 6), (10, 20, 30, 255))
+        background.putpixel((0, 0), (40, 50, 60, 255))
+        self.window.loaded_image = image.copy()
+        self.window.original_image = image.copy()
+        self.window.subject_mask = mask
+        self.window._set_replacement_image(Path("studio.png"), background, False)
+        self.window._select_output_mode(OUTPUT_IMAGE)
+
+        self.assertTrue(self.window.subject_position_x_input.isEnabled())
+        self.assertEqual(self.window.subject_position_x_input.value(), 3)
+        self.assertEqual(self.window.subject_position_y_input.value(), 2)
+
+        self.window.subject_position_x_input.setValue(5)
+        self.window.subject_position_y_input.setValue(3)
+        self.window.process_current_image()
+        export_image = self.window._export_image()
+
+        self.assertIsNotNone(export_image)
+        self.assertEqual(export_image.size, (8, 6))
+        self.assertEqual(export_image.getpixel((0, 0)), (40, 50, 60, 255))
+        self.assertEqual(export_image.getpixel((5, 3)), (255, 0, 0, 255))
+        self.assertEqual(export_image.getpixel((4, 2)), (10, 20, 30, 255))
+        self.assertIn(
+            "Subject position: X 5px, Y 3px",
+            self.window.result_meta_label.text(),
+        )
+
+    def test_subject_can_be_dragged_on_background_preview(self) -> None:
+        image = Image.new("RGBA", (5, 5), "white")
+        for y in range(1, 3):
+            for x in range(1, 3):
+                image.putpixel((x, y), (255, 0, 0, 255))
+        mask = Image.new("L", (5, 5), 0)
+        for y in range(1, 3):
+            for x in range(1, 3):
+                mask.putpixel((x, y), 255)
+        background = Image.new("RGBA", (8, 6), (10, 20, 30, 255))
+        self.window.loaded_image = image.copy()
+        self.window.original_image = image.copy()
+        self.window.subject_mask = mask
+        self.window.processed_canvas.resize(400, 300)
+        self.window._set_replacement_image(Path("studio.png"), background, False)
+        self.window._select_output_mode(OUTPUT_IMAGE)
+
+        self.window.process_current_image()
+        canvas = self.window.processed_canvas
+        subject_rect = canvas._subject_position_widget_rect()
+        image_rect = canvas._current_image_rect()
+        start = subject_rect.center()
+        end = start + QPoint(round(image_rect.width() / 8 * 2), 0)
+
+        canvas.mousePressEvent(
+            self.mouse_event(
+                QEvent.Type.MouseButtonPress,
+                start,
+                Qt.MouseButton.LeftButton,
+                Qt.MouseButton.LeftButton,
+            )
+        )
+        canvas.mouseMoveEvent(
+            self.mouse_event(
+                QEvent.Type.MouseMove,
+                end,
+                Qt.MouseButton.NoButton,
+                Qt.MouseButton.LeftButton,
+            )
+        )
+        canvas.mouseReleaseEvent(
+            self.mouse_event(
+                QEvent.Type.MouseButtonRelease,
+                end,
+                Qt.MouseButton.LeftButton,
+                Qt.MouseButton.NoButton,
+            )
+        )
+        export_image = self.window._export_image()
+
+        self.assertEqual(self.window.subject_background_position, (5, 2))
+        self.assertEqual(self.window.subject_position_x_input.value(), 5)
+        self.assertEqual(self.window.subject_position_y_input.value(), 2)
+        self.assertIsNotNone(export_image)
+        self.assertEqual(export_image.getpixel((5, 2)), (255, 0, 0, 255))
+        self.assertEqual(export_image.getpixel((3, 2)), (10, 20, 30, 255))
+
+    def test_image_background_auto_detects_subject_without_manual_mask(self) -> None:
+        image = Image.new("RGBA", (5, 5), "white")
+        for y in range(1, 3):
+            for x in range(1, 3):
+                image.putpixel((x, y), (255, 0, 0, 255))
+        mask = Image.new("L", (5, 5), 0)
+        for y in range(1, 3):
+            for x in range(1, 3):
+                mask.putpixel((x, y), 255)
+        background = Image.new("RGBA", (8, 6), (10, 20, 30, 255))
+        background.putpixel((0, 0), (40, 50, 60, 255))
+        self.window.loaded_image = image.copy()
+        self.window.original_image = image.copy()
+        self.window._set_replacement_image(Path("studio.png"), background, False)
+        self.window._select_output_mode(OUTPUT_IMAGE)
+
+        with patch("ui.main_window.detect_subject_mask", return_value=mask.copy()):
+            self.window.process_current_image()
+        export_image = self.window._export_image()
+
+        self.assertEqual(self.window.processed_result_source, "subject")
+        self.assertIsNotNone(self.window.subject_mask)
+        self.assertIsNotNone(export_image)
+        self.assertEqual(export_image.size, (8, 6))
+        self.assertEqual(export_image.getpixel((0, 0)), (40, 50, 60, 255))
+        self.assertEqual(export_image.getpixel((3, 2)), (255, 0, 0, 255))
+        self.assertIn(
+            "Auto subject background image",
+            self.window.result_meta_label.text(),
+        )
+
+    def test_subject_position_controls_fit_narrow_sidebar(self) -> None:
+        self.assertEqual(self.window.subject_position_x_input.maximumWidth(), 132)
+        self.assertEqual(self.window.subject_position_y_input.maximumWidth(), 132)
+        self.assertEqual(
+            self.window.subject_position_x_input.sizePolicy().horizontalPolicy(),
+            self.window.subject_position_y_input.sizePolicy().horizontalPolicy(),
+        )
+
     def test_clearing_subject_selection_discards_subject_result(self) -> None:
         image = Image.new("RGBA", (8, 8), "white")
         mask = Image.new("L", (8, 8), 255)
@@ -276,6 +459,46 @@ class MainWindowCropExportTests(unittest.TestCase):
         self.assertEqual(export_image.getpixel((0, 0)), (10, 20, 30, 255))
         self.assertEqual(export_image.getpixel((147, 206)), (255, 0, 0, 255))
         self.assertIn("ID photo subject background", self.window.result_meta_label.text())
+
+    def test_apply_image_background_after_id_photo_crop_preserves_photo_size(self) -> None:
+        image = Image.new("RGBA", (20, 20), "white")
+        for y in range(7, 14):
+            for x in range(7, 14):
+                image.putpixel((x, y), (255, 0, 0, 255))
+        mask = Image.new("L", (20, 20), 0)
+        for y in range(7, 14):
+            for x in range(7, 14):
+                mask.putpixel((x, y), 255)
+        background = Image.new("RGBA", (295, 413), (10, 20, 30, 255))
+        background.putpixel((0, 0), (40, 50, 60, 255))
+
+        self.window.source_path = Path("portrait.jpg")
+        self.window.loaded_image = image.copy()
+        self.window.original_image = image.copy()
+        self.window.subject_mask = mask
+
+        self.window.apply_subject_selection()
+        self.window.toggle_photo_crop_selection()
+        self.window.processed_canvas.set_crop_box((3, 0, 17, 20), notify=True)
+        self.window.apply_photo_crop()
+        self.window._set_replacement_image(Path("studio.png"), background, False)
+        self.window._select_output_mode(OUTPUT_IMAGE)
+        self.window.process_current_image()
+        export_image = self.window._export_image()
+
+        self.assertIsNotNone(export_image)
+        self.assertEqual(export_image.size, (295, 413))
+        self.assertEqual(self.window.processed_result_source, "photo")
+        self.assertEqual(export_image.getpixel((0, 0)), (40, 50, 60, 255))
+        self.assertEqual(export_image.getpixel((147, 206)), (255, 0, 0, 255))
+        self.assertIn(
+            "ID photo subject background image",
+            self.window.result_meta_label.text(),
+        )
+        self.assertIn(
+            "Image background: studio.png",
+            self.window.result_meta_label.text(),
+        )
 
     def test_id_photo_crop_starts_inside_zoomed_visible_area(self) -> None:
         image = Image.new("RGBA", (400, 400), (0, 0, 255, 255))

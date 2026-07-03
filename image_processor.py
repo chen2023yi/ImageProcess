@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 
 import numpy as np
-from PIL import Image, ImageDraw, ImageFilter
+from PIL import Image, ImageDraw, ImageFilter, ImageOps
 
 
 PURE_GREEN = (0, 255, 0)
@@ -18,6 +18,7 @@ MODE_COLOR = "color"
 MODE_LIGHT_NEUTRAL = "light_neutral"
 OUTPUT_TRANSPARENT = "transparent"
 OUTPUT_SOLID = "solid"
+OUTPUT_IMAGE = "image"
 DEFAULT_REPLACEMENT_COLOR = (255, 255, 255)
 SUPPORTED_EXTENSIONS = {".png", ".jpg", ".jpeg"}
 REMBG_MODEL_NAME = "u2net_human_seg"
@@ -61,6 +62,7 @@ def remove_background(
     neutral_chroma_threshold: int = DEFAULT_NEUTRAL_CHROMA_THRESHOLD,
     output_mode: str = OUTPUT_TRANSPARENT,
     replacement_color: tuple[int, int, int] = DEFAULT_REPLACEMENT_COLOR,
+    replacement_image: Image.Image | None = None,
 ) -> ProcessResult:
     rgba_image = image.convert("RGBA")
     pixels = np.array(rgba_image, dtype=np.uint8)
@@ -89,6 +91,10 @@ def remove_background(
         replacement = np.array(replacement_color, dtype=np.uint8)
         pixels[mask, :3] = replacement
         pixels[mask, 3] = 255
+    elif output_mode == OUTPUT_IMAGE:
+        fitted_background = _fit_background_image(replacement_image, rgba_image.size)
+        background_pixels = np.array(fitted_background, dtype=np.uint8)
+        pixels[mask] = background_pixels[mask]
     else:
         raise ValueError(f"Unsupported output mode: {output_mode}")
 
@@ -159,6 +165,7 @@ def extract_subject(
     polygon: list[tuple[int, int]] | tuple[tuple[int, int], ...],
     output_mode: str = OUTPUT_TRANSPARENT,
     replacement_color: tuple[int, int, int] = DEFAULT_REPLACEMENT_COLOR,
+    replacement_image: Image.Image | None = None,
 ) -> ProcessResult:
     rgba_image = image.convert("RGBA")
     subject_mask = _polygon_to_mask(rgba_image.size, polygon)
@@ -167,6 +174,7 @@ def extract_subject(
         subject_mask,
         output_mode=output_mode,
         replacement_color=replacement_color,
+        replacement_image=replacement_image,
     )
 
 
@@ -175,17 +183,16 @@ def extract_subject_from_mask(
     subject_mask: Image.Image,
     output_mode: str = OUTPUT_TRANSPARENT,
     replacement_color: tuple[int, int, int] = DEFAULT_REPLACEMENT_COLOR,
+    replacement_image: Image.Image | None = None,
+    subject_position: tuple[int, int] | None = None,
+    use_replacement_canvas: bool = False,
 ) -> ProcessResult:
     rgba_image = image.convert("RGBA")
     subject_mask = _normalize_subject_mask(subject_mask, rgba_image.size)
     mask_pixels = np.array(subject_mask, dtype=np.uint8)
 
     if output_mode == OUTPUT_TRANSPARENT:
-        pixels = np.array(rgba_image, dtype=np.uint8)
-        alpha = pixels[:, :, 3].astype(np.uint16)
-        mask_alpha = mask_pixels.astype(np.uint16)
-        pixels[:, :, 3] = ((alpha * mask_alpha + 127) // 255).astype(np.uint8)
-        result_image = Image.fromarray(pixels, mode="RGBA")
+        result_image = _subject_layer_image(rgba_image, subject_mask)
     elif output_mode == OUTPUT_SOLID:
         replacement_image = Image.new(
             "RGBA",
@@ -193,11 +200,133 @@ def extract_subject_from_mask(
             (*replacement_color, 255),
         )
         result_image = Image.composite(rgba_image, replacement_image, subject_mask)
+    elif output_mode == OUTPUT_IMAGE:
+        if use_replacement_canvas:
+            result_image = _compose_subject_on_background_canvas(
+                rgba_image,
+                subject_mask,
+                replacement_image,
+                subject_position,
+            )
+        else:
+            background_image = _fit_background_image(replacement_image, rgba_image.size)
+            result_image = Image.composite(rgba_image, background_image, subject_mask)
     else:
         raise ValueError(f"Unsupported output mode: {output_mode}")
 
     background_pixels = int((mask_pixels < 128).sum())
     return ProcessResult(image=result_image, removed_pixels=background_pixels)
+
+
+def subject_bounding_box(
+    subject_mask: Image.Image,
+    size: tuple[int, int],
+) -> tuple[int, int, int, int] | None:
+    mask = _normalize_subject_mask(subject_mask, size)
+    return mask.getbbox()
+
+
+def subject_layer_from_mask(
+    image: Image.Image,
+    subject_mask: Image.Image,
+) -> tuple[Image.Image, tuple[int, int, int, int]]:
+    rgba_image = image.convert("RGBA")
+    normalized_mask = _normalize_subject_mask(subject_mask, rgba_image.size)
+    bounds = normalized_mask.getbbox()
+    if bounds is None:
+        raise ValueError("Subject mask does not contain any foreground pixels.")
+    return _subject_layer_image(rgba_image, normalized_mask).crop(bounds), bounds
+
+
+def _subject_layer_image(
+    rgba_image: Image.Image,
+    subject_mask: Image.Image,
+) -> Image.Image:
+    pixels = np.array(rgba_image, dtype=np.uint8)
+    mask_pixels = np.array(subject_mask, dtype=np.uint8)
+    alpha = pixels[:, :, 3].astype(np.uint16)
+    mask_alpha = mask_pixels.astype(np.uint16)
+    pixels[:, :, 3] = ((alpha * mask_alpha + 127) // 255).astype(np.uint8)
+    return Image.fromarray(pixels, mode="RGBA")
+
+
+def _compose_subject_on_background_canvas(
+    rgba_image: Image.Image,
+    subject_mask: Image.Image,
+    replacement_image: Image.Image | None,
+    subject_position: tuple[int, int] | None,
+) -> Image.Image:
+    if replacement_image is None:
+        raise ValueError("Choose a background image before using image output mode.")
+
+    background = replacement_image.convert("RGBA").copy()
+    subject_bounds = subject_bounding_box(subject_mask, rgba_image.size)
+    if subject_bounds is None:
+        raise ValueError("Subject mask does not contain any foreground pixels.")
+
+    subject_layer = _subject_layer_image(rgba_image, subject_mask).crop(subject_bounds)
+    if subject_position is None:
+        left = (background.width - subject_layer.width) // 2
+        top = (background.height - subject_layer.height) // 2
+    else:
+        left, top = (int(value) for value in subject_position)
+
+    _alpha_composite_clipped(background, subject_layer, left, top)
+    return background
+
+
+def _alpha_composite_clipped(
+    background: Image.Image,
+    foreground: Image.Image,
+    left: int,
+    top: int,
+) -> None:
+    destination_left = max(0, left)
+    destination_top = max(0, top)
+    source_left = max(0, -left)
+    source_top = max(0, -top)
+    width = min(
+        foreground.width - source_left,
+        background.width - destination_left,
+    )
+    height = min(
+        foreground.height - source_top,
+        background.height - destination_top,
+    )
+    if width <= 0 or height <= 0:
+        return
+
+    foreground_crop = foreground.crop(
+        (
+            source_left,
+            source_top,
+            source_left + width,
+            source_top + height,
+        )
+    )
+    background.alpha_composite(foreground_crop, (destination_left, destination_top))
+
+
+def _fit_background_image(
+    replacement_image: Image.Image | None,
+    size: tuple[int, int],
+) -> Image.Image:
+    if replacement_image is None:
+        raise ValueError("Choose a background image before using image output mode.")
+
+    width, height = (int(value) for value in size)
+    if width <= 0 or height <= 0:
+        raise ValueError("Background image target size must be positive.")
+
+    rgba_image = replacement_image.convert("RGBA")
+    if rgba_image.size == (width, height):
+        return rgba_image.copy()
+    return ImageOps.fit(
+        rgba_image,
+        (width, height),
+        method=Image.Resampling.LANCZOS,
+        centering=(0.5, 0.5),
+    )
 
 
 def detect_subject_mask(image: Image.Image) -> Image.Image:

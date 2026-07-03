@@ -171,37 +171,30 @@ QLabel#StatusBlocked {
     font-weight: 600;
 }
 
-QFrame#WorkflowStep,
-QFrame#WorkflowStepActive {
+QFrame#ToolCard {
     background: #FFFFFF;
     border: 1px solid #E4E7EC;
     border-radius: 8px;
 }
 
-QFrame#WorkflowStepActive {
-    background: #F8FBFF;
-    border-color: #93C5FD;
-}
-
-QLabel#WorkflowNumber,
-QLabel#WorkflowNumberActive {
-    background: #F2F4F7;
+QLabel#ToolMark {
+    background: #2563EB;
     border-radius: 17px;
-    color: #667085;
-    font-size: 13px;
+    color: #FFFFFF;
+    font-size: 11px;
     font-weight: 700;
     qproperty-alignment: AlignCenter;
 }
 
-QLabel#WorkflowNumberActive {
-    background: #2563EB;
-    color: #FFFFFF;
-}
-
-QLabel#WorkflowStepTitle {
+QLabel#ToolTitle {
     color: #172033;
     font-size: 13px;
     font-weight: 600;
+}
+
+QLabel#ToolDescription {
+    color: #667085;
+    font-size: 12px;
 }
 
 QPushButton {
