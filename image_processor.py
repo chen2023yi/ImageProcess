@@ -776,7 +776,7 @@ def _center_subject_prior(width: int, height: int) -> np.ndarray:
     return (1.0 - np.clip(ellipse, 0, 1)).astype(np.float32)
 
 
-def _background_distance_score(rgb_pixels: np.ndarray) -> np.ndarray:
+def _nearest_border_color_distance(rgb_pixels: np.ndarray, center_count: int) -> np.ndarray:
     height, width = rgb_pixels.shape[:2]
     border = max(1, int(min(width, height) * 0.08))
     border_pixels = np.concatenate(
@@ -788,10 +788,23 @@ def _background_distance_score(rgb_pixels: np.ndarray) -> np.ndarray:
         ],
         axis=0,
     ).astype(np.float32)
-    centers = _sample_background_centers(border_pixels, 10)
-    pixels = rgb_pixels.astype(np.float32)
-    distances = np.linalg.norm(pixels[:, :, None, :] - centers[None, None, :, :], axis=3)
-    return np.clip(distances.min(axis=2) / 180.0, 0, 1).astype(np.float32)
+    centers = _sample_background_centers(border_pixels, center_count)
+    pixels = rgb_pixels.reshape(-1, 3)
+    distances = np.empty(len(pixels), dtype=np.float32)
+    # Bound the pixel × color × channel temporary for full-resolution portraits.
+    block_size = 65_536
+    for start in range(0, len(pixels), block_size):
+        stop = min(start + block_size, len(pixels))
+        delta = pixels[start:stop, None, :] - centers
+        squared = np.einsum("pck,pck->pc", delta, delta)
+        np.sqrt(squared.min(axis=1), out=distances[start:stop])
+    return distances.reshape(height, width)
+
+
+def _background_distance_score(rgb_pixels: np.ndarray) -> np.ndarray:
+    distances = _nearest_border_color_distance(rgb_pixels, 10)
+    distances /= 180.0
+    return np.clip(distances, 0, 1, out=distances)
 
 
 def _skin_likelihood_score(rgb_pixels: np.ndarray) -> np.ndarray:
@@ -1085,21 +1098,8 @@ def _detect_subject_mask_fallback(rgb_pixels: np.ndarray) -> Image.Image:
     if width <= 0 or height <= 0:
         raise ValueError("Subject detection requires a non-empty image.")
 
-    border = max(1, int(min(width, height) * 0.08))
-    border_pixels = np.concatenate(
-        [
-            rgb_pixels[:border, :, :].reshape(-1, 3),
-            rgb_pixels[-border:, :, :].reshape(-1, 3),
-            rgb_pixels[:, :border, :].reshape(-1, 3),
-            rgb_pixels[:, -border:, :].reshape(-1, 3),
-        ],
-        axis=0,
-    ).astype(np.float32)
-    centers = _sample_background_centers(border_pixels, 8)
-
-    pixels = rgb_pixels.astype(np.float32)
-    distances = np.linalg.norm(pixels[:, :, None, :] - centers[None, None, :, :], axis=3)
-    background_distance = distances.min(axis=2) / 441.7
+    background_distance = _nearest_border_color_distance(rgb_pixels, 8)
+    background_distance /= 441.7
 
     y_grid, x_grid = np.ogrid[:height, :width]
     normalized_x = (x_grid - width * 0.5) / max(width * 0.45, 1)

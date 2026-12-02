@@ -17,3 +17,20 @@ jobs:
           cache: pip
       - run: python -m pip install -r requirements.txt
       - run: python -m unittest discover -s tests -v
+      - name: Open the main window and exit the Qt event loop
+        env:
+          QT_QPA_PLATFORM: offscreen
+        shell: python
+        run: |
+          import sys
+          sys.path.insert(0, ".")
+          from PySide6.QtCore import QTimer
+          import main
+
+          class SmokeApplication(main.QApplication):
+              def __init__(self, arguments):
+                  super().__init__(arguments)
+                  QTimer.singleShot(0, self.quit)
+
+          main.QApplication = SmokeApplication
+          raise SystemExit(main.main())

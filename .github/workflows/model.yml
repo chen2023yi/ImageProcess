@@ -1,0 +1,43 @@
+name: Offline model check
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - ".github/workflows/model.yml"
+      - "download_models.py"
+      - "image_processor.py"
+      - "requirements.txt"
+
+permissions:
+  contents: read
+
+jobs:
+  inference:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - run: python -m pip install -r requirements.txt
+      - uses: actions/cache@v4
+        with:
+          path: models/rembg
+          key: u2net-human-${{ hashFiles('download_models.py') }}
+      - run: python download_models.py
+      - name: Run local CPU inference
+        shell: python
+        run: |
+          import sys
+          sys.path.insert(0, ".")
+          from PIL import Image, ImageDraw
+          from image_processor import _detect_subject_mask_with_local_model
+
+          image = Image.new("RGB", (96, 128), "navy")
+          ImageDraw.Draw(image).ellipse((28, 18, 68, 104), fill="wheat")
+          mask = _detect_subject_mask_with_local_model(image)
+          assert mask is not None, "The installed ONNX model failed to produce a mask"
+          assert mask.mode == "L" and mask.size == image.size

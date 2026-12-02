@@ -6,6 +6,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
+import numpy as np
 from PIL import Image, ImageDraw
 
 os.environ.setdefault("IMAGEPRO_DISABLE_REMBG", "1")
@@ -21,7 +22,9 @@ from image_processor import (
     paint_subject_mask,
     remove_background,
     save_png,
+    _nearest_border_color_distance,
     _refine_local_model_mask,
+    _sample_background_centers,
 )
 
 
@@ -86,6 +89,21 @@ class ImageOutputTests(unittest.TestCase):
                                            replacement_image=background)
         self.assertEqual(result.image.tobytes(), expected.tobytes())
         self.assertEqual(background.getpixel((0, 0)), (0, 0, 255, 96))
+
+    def test_blocked_border_distance_matches_full_array_across_a_block_boundary(self) -> None:
+        rng = np.random.default_rng(42)
+        # A non-contiguous RGB view mirrors an RGBA import with its alpha sliced off.
+        rgba = rng.integers(0, 256, size=(251, 281, 4), dtype=np.uint8)
+        pixels = rgba[:, :, :3]
+        border = max(1, int(min(pixels.shape[:2]) * 0.08))
+        edges = [pixels[:border], pixels[-border:], pixels[:, :border], pixels[:, -border:]]
+        samples = np.concatenate([edge.reshape(-1, 3) for edge in edges]).astype(np.float32)
+        for count in (8, 10):
+            with self.subTest(centers=count):
+                centers = _sample_background_centers(samples, count)
+                expected = np.linalg.norm(pixels[:, :, None, :] - centers, axis=3).min(axis=2)
+                result = _nearest_border_color_distance(pixels, count)
+                np.testing.assert_array_equal(result, expected)
 
     def test_color_distance_is_inclusive_and_does_not_overflow(self) -> None:
         image = Image.new("RGB", (3, 1))
