@@ -4,6 +4,7 @@ import os
 import time
 import unittest
 from pathlib import Path
+from threading import Event, get_ident
 from unittest.mock import patch
 
 from PIL import Image
@@ -11,7 +12,7 @@ from PIL import Image
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 os.environ.setdefault("IMAGEPRO_DISABLE_REMBG", "1")
 
-from PySide6.QtCore import QEvent, QPoint, QPointF, Qt  # noqa: E402
+from PySide6.QtCore import QEvent, QPoint, QPointF, Qt, QTimer  # noqa: E402
 from PySide6.QtGui import QMouseEvent  # noqa: E402
 from PySide6.QtWidgets import QApplication, QFrame, QLabel  # noqa: E402
 
@@ -341,6 +342,7 @@ class MainWindowCropExportTests(unittest.TestCase):
 
         with patch("ui.main_window.detect_subject_mask", return_value=mask.copy()):
             self.window.process_current_image()
+            self.assertTrue(self.wait_until(lambda: not self.window._is_subject_detection_running()))
         export_image = self.window._export_image()
 
         self.assertEqual(self.window.processed_result_source, "subject")
@@ -353,6 +355,57 @@ class MainWindowCropExportTests(unittest.TestCase):
             "Auto subject background image",
             self.window.result_meta_label.text(),
         )
+
+    def test_auto_detection_leaves_the_event_loop_responsive_and_ignores_a_second_request(self) -> None:
+        self.window.original_image = Image.new("RGBA", (12, 12), "red")
+        self.window._set_replacement_image(Path("blue.png"), Image.new("RGB", (20, 20), "blue"), False)
+        self.window._select_output_mode(OUTPUT_IMAGE)
+        gui_thread_id = get_ident()
+        worker_ids = []
+        entered, release, heartbeat = Event(), Event(), Event()
+
+        def detect(image):
+            worker_ids.append(get_ident())
+            entered.set()
+            if get_ident() != gui_thread_id and not release.wait(5):
+                raise RuntimeError("Test worker was not released")
+            return Image.new("L", image.size, 255)
+
+        with patch("ui.main_window.detect_subject_mask", side_effect=detect):
+            try:
+                self.window.process_current_image()
+                self.assertTrue(entered.wait(2))
+                self.assertTrue(self.window._is_subject_detection_running())
+                self.assertFalse(self.window.drop_button.isEnabled())
+                self.assertFalse(self.window.photo_crop_select_button.isEnabled())
+                self.assertFalse(self.window.output_mode_combo.isEnabled())
+                self.window.detect_subject()
+                QTimer.singleShot(0, heartbeat.set)
+                self.assertTrue(self.wait_until(heartbeat.is_set))
+            finally:
+                release.set()
+                self.assertTrue(self.wait_until(lambda: not self.window._is_subject_detection_running()))
+        self.assertEqual(len(worker_ids), 1)
+        self.assertNotEqual(worker_ids[0], gui_thread_id)
+        self.assertTrue(self.window.export_button.isEnabled())
+
+    def test_failed_detection_restores_controls_and_keeps_the_previous_export(self) -> None:
+        self.window.original_image = Image.new("RGBA", (12, 12), "red")
+        self.window.crop_applied = True
+        self.window._set_replacement_image(Path("blue.png"), Image.new("RGB", (20, 20), "blue"), False)
+        self.window._select_output_mode(OUTPUT_IMAGE)
+        with (
+            patch("ui.main_window.detect_subject_mask", side_effect=RuntimeError("detector unavailable")),
+            patch.object(self.window, "_show_error") as error,
+        ):
+            self.window.process_current_image()
+            self.assertTrue(self.wait_until(lambda: not self.window._is_subject_detection_running()))
+        error.assert_called_once_with("Could not detect subject", "detector unavailable")
+        self.assertTrue(self.window.drop_button.isEnabled())
+        self.assertTrue(self.window.process_button.isEnabled())
+        self.assertTrue(self.window.output_mode_combo.isEnabled())
+        self.assertTrue(self.window.export_button.isEnabled())
+        self.assertIs(self.window._export_image(), self.window.original_image)
 
     def test_subject_position_controls_fit_narrow_sidebar(self) -> None:
         self.assertEqual(self.window.subject_position_x_input.maximumWidth(), 132)

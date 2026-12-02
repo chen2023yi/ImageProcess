@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from collections.abc import Callable
 import time
 from pathlib import Path
 
@@ -66,22 +65,25 @@ PHOTO_SIZE_2_INCH = (413, 579)
 PHOTO_SIZE_CUSTOM = "custom"
 
 
-class ImageTaskThread(QThread):
-    task_finished = Signal(object, float)
-    task_failed = Signal(str)
-
-    def __init__(self, task: Callable[[], object], parent=None) -> None:  # noqa: ANN001
+class SubjectDetectionThread(QThread):
+    def __init__(
+        self, image: Image.Image, background: Image.Image | None, parent: QWidget
+    ) -> None:
         super().__init__(parent)
-        self._task = task
+        self.image = image
+        self.background = background
+        self.mask: Image.Image | None = None
+        self.error: str | None = None
+        self.elapsed = 0.0
 
     def run(self) -> None:
         start = time.perf_counter()
         try:
-            result = self._task()
+            self.mask = detect_subject_mask(self.image)
         except Exception as exc:  # noqa: BLE001
-            self.task_failed.emit(str(exc))
-            return
-        self.task_finished.emit(result, time.perf_counter() - start)
+            self.error = str(exc)
+        finally:
+            self.elapsed = time.perf_counter() - start
 
 
 class ColorSwatch(QLabel):
@@ -1396,7 +1398,7 @@ class MainWindow(QMainWindow):
         self.original_image: Image.Image | None = None
         self.processed_result: ProcessResult | None = None
         self.processed_result_source: str | None = None
-        self.subject_detection_thread: ImageTaskThread | None = None
+        self.subject_detection_thread: SubjectDetectionThread | None = None
         self.crop_box: tuple[int, int, int, int] | None = None
         self.crop_applied = False
         self.subject_mask: Image.Image | None = None
@@ -2415,7 +2417,7 @@ class MainWindow(QMainWindow):
             return
 
         if self.output_mode == OUTPUT_IMAGE and self.replacement_image is not None:
-            self._apply_auto_subject_image_background()
+            self._start_subject_detection(self.replacement_image)
             return
 
         self.process_button.setEnabled(False)
@@ -2458,51 +2460,6 @@ class MainWindow(QMainWindow):
         self._refresh_process_button()
         self.export_button.setEnabled(True)
         self._update_status(f"Background applied in {elapsed:.2f}s")
-
-    def _apply_auto_subject_image_background(self) -> None:
-        if self.original_image is None or self.replacement_image is None:
-            return
-
-        self.process_button.setEnabled(False)
-        self.subject_select_button.setEnabled(False)
-        self.subject_refine_button.setEnabled(False)
-        self.subject_apply_button.setEnabled(False)
-        self.export_button.setEnabled(False)
-        self.process_button.setText("Detecting...")
-        self.result_meta_label.setText(
-            "Detecting subject...\nPlacing it on the selected background image."
-        )
-        self._update_status("Detecting subject for background image")
-        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
-        QApplication.processEvents()
-
-        try:
-            subject_mask = detect_subject_mask(self.original_image)
-        except Exception as exc:  # noqa: BLE001
-            if QApplication.overrideCursor() is not None:
-                QApplication.restoreOverrideCursor()
-            self.process_button.setText("Apply Background")
-            self.subject_select_button.setEnabled(self.original_image is not None)
-            self._refresh_process_button()
-            self._refresh_export_button()
-            self._show_error("Could not detect subject", str(exc))
-            return
-        finally:
-            if QApplication.overrideCursor() is not None:
-                QApplication.restoreOverrideCursor()
-
-        self._set_subject_mask(subject_mask, invalidate_result=False)
-        self.apply_subject_selection(
-            output_mode=OUTPUT_IMAGE,
-            replacement_image=self.replacement_image,
-            result_mode="Auto subject background image",
-            applying_message=(
-                "Applying background image...\n"
-                "Using the automatically detected subject."
-            ),
-            status_message="Replacing background with selected image",
-            done_status="Background image applied",
-        )
 
     def export_png(self) -> None:
         export_image = self._export_image()
@@ -2878,6 +2835,9 @@ class MainWindow(QMainWindow):
         return part.resize(photo.size, Image.Resampling.LANCZOS)
 
     def detect_subject(self) -> None:
+        self._start_subject_detection()
+
+    def _start_subject_detection(self, background: Image.Image | None = None) -> None:
         if self._is_subject_detection_running():
             return
 
@@ -2885,6 +2845,10 @@ class MainWindow(QMainWindow):
             self._show_error("No image loaded", "Import an image before detecting a subject.")
             return
 
+        thread = SubjectDetectionThread(self.original_image.copy(), background, self)
+        thread.finished.connect(self._subject_detection_finished)
+        thread.finished.connect(thread.deleteLater)
+        self.subject_detection_thread = thread
         self._stop_crop_selection(clear_selection=True)
         self.clear_crop_box()
         self._stop_subject_selection(clear_selection=False)
@@ -2898,20 +2862,16 @@ class MainWindow(QMainWindow):
         self.process_button.setEnabled(False)
         self.crop_select_button.setEnabled(False)
         self.drop_button.setEnabled(False)
+        self._refresh_output_controls()
+        self._refresh_photo_crop_controls()
+        if background is not None:
+            self.process_button.setText("Detecting...")
         self.result_meta_label.setText(
             "Detecting subject...\nRunning local model and OpenCV fallback."
         )
         self.export_button.setEnabled(False)
         self._update_status("Detecting subject locally")
         QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
-        QApplication.processEvents()
-
-        image = self.original_image.copy()
-        thread = ImageTaskThread(lambda: detect_subject_mask(image), self)
-        thread.task_finished.connect(self._subject_detection_finished)
-        thread.task_failed.connect(self._subject_detection_failed)
-        thread.finished.connect(thread.deleteLater)
-        self.subject_detection_thread = thread
         thread.start()
 
     def toggle_subject_selection(self) -> None:
@@ -3481,19 +3441,8 @@ class MainWindow(QMainWindow):
         return (left, top, left + crop_width, top + crop_height)
 
     def _is_subject_detection_running(self) -> bool:
-        return (
-            self.subject_detection_thread is not None
-            and self.subject_detection_thread.isRunning()
-        )
-
-    def _finish_subject_detection_task(self) -> None:
-        if QApplication.overrideCursor() is not None:
-            QApplication.restoreOverrideCursor()
-        self.subject_detection_thread = None
-        has_image = self.original_image is not None
-        self.drop_button.setEnabled(True)
-        self._refresh_process_button()
-        self.crop_select_button.setEnabled(has_image)
+        # The UI owns the job until it consumes the finished notification.
+        return self.subject_detection_thread is not None
 
     def _restore_subject_controls(self) -> None:
         has_image = self.original_image is not None
@@ -3507,32 +3456,41 @@ class MainWindow(QMainWindow):
         self.subject_clear_button.setEnabled(has_mask)
         self._refresh_export_button()
 
-    def _subject_detection_finished(self, result: object, elapsed: float) -> None:
-        self._finish_subject_detection_task()
-        if not isinstance(result, Image.Image):
-            self.result_meta_label.setText(
-                "Subject detection failed.\nNo usable mask was returned."
-            )
-            self._restore_subject_controls()
-            self._show_error(
-                "Could not detect subject",
-                "The detector did not return a usable mask.",
-            )
+    def _subject_detection_finished(self) -> None:
+        thread = self.subject_detection_thread
+        if thread is None:
             return
 
-        self._set_subject_mask(result, invalidate_result=False)
-        self.subject_select_button.setText("Detect Again")
-        self.subject_select_button.setEnabled(True)
-        self._update_status(f"Subject detected in {elapsed:.2f}s")
-        self.apply_subject_selection()
-
-    def _subject_detection_failed(self, message: str) -> None:
-        self._finish_subject_detection_task()
-        self.result_meta_label.setText(
-            "Subject detection failed.\nTry detecting again or use background mode."
-        )
+        self.subject_detection_thread = None
+        QApplication.restoreOverrideCursor()
+        self.process_button.setText("Apply Background")
+        self.drop_button.setEnabled(True)
+        self.crop_select_button.setEnabled(self.original_image is not None)
+        self._refresh_output_controls()
+        self._refresh_photo_crop_controls()
         self._restore_subject_controls()
-        self._show_error("Could not detect subject", message)
+
+        if thread.error is not None or not isinstance(thread.mask, Image.Image):
+            self.result_meta_label.setText("Subject detection failed. Try detecting again.")
+            self._show_error("Could not detect subject", thread.error or "No usable mask was returned.")
+            return
+
+        self._set_subject_mask(thread.mask, invalidate_result=False)
+        self._update_status(f"Subject detected in {thread.elapsed:.2f}s")
+        if thread.background is None:
+            if self.output_mode == OUTPUT_IMAGE and self.replacement_image is None:
+                self.apply_subject_selection(output_mode=OUTPUT_TRANSPARENT)
+            else:
+                self.apply_subject_selection()
+        elif self.output_mode == OUTPUT_IMAGE and self.replacement_image is thread.background:
+            self.apply_subject_selection(
+                output_mode=OUTPUT_IMAGE,
+                replacement_image=thread.background,
+                result_mode="Auto subject background image",
+                applying_message="Applying the selected background image...",
+                status_message="Replacing background with selected image",
+                done_status="Background image applied",
+            )
 
     def _stop_crop_selection(self, clear_selection: bool) -> None:
         self.original_canvas.set_crop_enabled(False)
@@ -3828,8 +3786,10 @@ class MainWindow(QMainWindow):
         self._refresh_process_button()
 
     def _refresh_output_controls(self) -> None:
-        solid_mode = self.output_mode == OUTPUT_SOLID
-        image_mode = self.output_mode == OUTPUT_IMAGE
+        available = not self._is_subject_detection_running()
+        self.output_mode_combo.setEnabled(available)
+        solid_mode = available and self.output_mode == OUTPUT_SOLID
+        image_mode = available and self.output_mode == OUTPUT_IMAGE
         self.replacement_color_swatch.set_click_enabled(solid_mode)
         self.replacement_color_value_label.setEnabled(solid_mode)
         self.replacement_image_button.setEnabled(image_mode)
