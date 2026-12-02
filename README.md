@@ -6,7 +6,7 @@ The app is built with Python, PySide6, Pillow, and numpy. It supports importing 
 
 ## Features
 
-- Import PNG, JPG, and JPEG images
+- Import PNG, JPG, and JPEG images with EXIF rotation and mirroring applied before editing
 - Drag and drop image import
 - Side-by-side original and processed previews
 - Mouse-wheel zoom on the processed preview for edge/detail inspection, with right-drag pan and reset
@@ -19,7 +19,7 @@ The app is built with Python, PySide6, Pillow, and numpy. It supports importing 
 - Remove pixels near the selected color with tolerance control
 - Remove light or gray low-saturation backgrounds
 - Export transparent PNG files
-- Replace the detected background with a selected solid color
+- Replace the detected background with a solid color or an image, including on transparent PNGs
 - Crop the processed result into 1 inch, 2 inch, or custom-size ID photos
 - Preview transparent results on checkerboard, dark, blue, or yellow backgrounds
 - One-click Windows launcher with `start.bat`
@@ -77,10 +77,11 @@ The app opens maximized by default.
 6. Adjust `Color tolerance` or `Light cutoff` if needed.
 7. Choose an output mode:
    - `Transparent`: exports with alpha transparency.
-   - `Solid color`: replaces the detected background with the selected background color.
-8. Click `Apply Background`. If a subject mask is active, the app uses that mask to make the background transparent or replace it with the selected solid color. If no subject mask is active, it uses the selected color/light background mode.
+   - `Solid color`: fills the background with the replacement color.
+   - `Image`: places the subject on the chosen background image. Drag the subject or use the position controls to move it.
+8. Click `Apply Background` for the chosen fill. With a subject mask active, `Apply Subject` produces the selected output, including transparency. In transparent mode, `Apply Background` uses the subject background swatch as a quick solid fill. When using an image background without a mask, the app detects the subject automatically.
 9. Optional: in `ID Photo`, choose `1 inch`, `2 inch`, or `Custom`, then click `Select ID Photo Crop`. Move or resize the fixed crop box on the processed preview, or mouse-wheel zoom and right-drag the image underneath it, then click `Apply ID Photo Crop`.
-10. Click `Export PNG`.
+10. Click `Export PNG` to save the last applied preview. You can change a cropped ID photo’s background again while keeping its dimensions and the original soft edges.
 
 Cropping keeps the selected rectangle as-is. It does not stretch the image or force the crop into a square.
 

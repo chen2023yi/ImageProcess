@@ -5,6 +5,7 @@ import hashlib
 import importlib.util
 import os
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageFilter, ImageOps
@@ -36,6 +37,9 @@ _REMBG_VALID_MODEL_DIR: Path | None = None
 class ProcessResult:
     image: Image.Image
     removed_pixels: int
+    # Keep the unflattened foreground and its origin for subsequent photo edits.
+    foreground: Image.Image | None = None
+    foreground_position: tuple[int, int] = (0, 0)
 
 
 def is_supported_image(path: str | Path) -> bool:
@@ -50,7 +54,7 @@ def load_image(path: str | Path) -> Image.Image:
         raise ValueError("Only PNG, JPG, and JPEG images are supported.")
 
     with Image.open(image_path) as image:
-        return image.convert("RGBA")
+        return ImageOps.exif_transpose(image).convert("RGBA")
 
 
 def remove_background(
@@ -66,13 +70,14 @@ def remove_background(
 ) -> ProcessResult:
     rgba_image = image.convert("RGBA")
     pixels = np.array(rgba_image, dtype=np.uint8)
-    rgb_pixels = pixels[:, :, :3].astype(np.int16)
+    rgb_pixels = pixels[:, :, :3]
 
     if mode == MODE_COLOR:
         tolerance = max(0, int(tolerance))
-        target = np.array(background_color, dtype=np.int16)
-        color_distance = np.linalg.norm(rgb_pixels - target, axis=2)
-        mask = color_distance <= tolerance
+        delta = rgb_pixels - np.asarray(background_color, dtype=np.int32)
+        # Squared RGB distance fits in int32, even from black to white.
+        distance_squared = np.einsum("...c,...c->...", delta, delta)
+        mask = distance_squared <= tolerance * tolerance
     elif mode == MODE_LIGHT_NEUTRAL:
         lightness_threshold = max(0, min(255, int(lightness_threshold)))
         neutral_chroma_threshold = max(0, min(255, int(neutral_chroma_threshold)))
@@ -85,21 +90,30 @@ def remove_background(
     else:
         raise ValueError(f"Unsupported background removal mode: {mode}")
 
+    pixels[mask, 3] = 0
+    foreground = Image.fromarray(pixels)
+    result = composite_foreground(foreground, output_mode, replacement_color, replacement_image)
+    removed_pixels = int(mask.sum())
+    has_foreground = removed_pixels > 0 or rgba_image.getchannel("A").getextrema()[0] < 255
+    return ProcessResult(result, removed_pixels, foreground if has_foreground else None)
+
+
+def composite_foreground(
+    foreground: Image.Image,
+    output_mode: str,
+    replacement_color: tuple[int, int, int] = DEFAULT_REPLACEMENT_COLOR,
+    replacement_image: Image.Image | None = None,
+) -> Image.Image:
+    """Apply a background to an RGBA foreground with its final coverage already set."""
     if output_mode == OUTPUT_TRANSPARENT:
-        pixels[mask, 3] = 0
-    elif output_mode == OUTPUT_SOLID:
-        replacement = np.array(replacement_color, dtype=np.uint8)
-        pixels[mask, :3] = replacement
-        pixels[mask, 3] = 255
+        return foreground
+    if output_mode == OUTPUT_SOLID:
+        background = Image.new("RGBA", foreground.size, (*replacement_color, 255))
     elif output_mode == OUTPUT_IMAGE:
-        fitted_background = _fit_background_image(replacement_image, rgba_image.size)
-        background_pixels = np.array(fitted_background, dtype=np.uint8)
-        pixels[mask] = background_pixels[mask]
+        background = _fit_background_image(replacement_image, foreground.size)
     else:
         raise ValueError(f"Unsupported output mode: {output_mode}")
-
-    cleaned_image = Image.fromarray(pixels, mode="RGBA")
-    return ProcessResult(image=cleaned_image, removed_pixels=int(mask.sum()))
+    return Image.alpha_composite(background, foreground)
 
 
 def remove_green_background(
@@ -189,33 +203,14 @@ def extract_subject_from_mask(
 ) -> ProcessResult:
     rgba_image = image.convert("RGBA")
     subject_mask = _normalize_subject_mask(subject_mask, rgba_image.size)
-    mask_pixels = np.array(subject_mask, dtype=np.uint8)
+    background_pixels = sum(subject_mask.histogram()[:128])
+    if output_mode == OUTPUT_IMAGE and use_replacement_canvas:
+        layer, _ = subject_layer_from_mask(rgba_image, subject_mask)
+        return place_subject_on_background(layer, replacement_image, subject_position, background_pixels)
 
-    if output_mode == OUTPUT_TRANSPARENT:
-        result_image = _subject_layer_image(rgba_image, subject_mask)
-    elif output_mode == OUTPUT_SOLID:
-        replacement_image = Image.new(
-            "RGBA",
-            rgba_image.size,
-            (*replacement_color, 255),
-        )
-        result_image = Image.composite(rgba_image, replacement_image, subject_mask)
-    elif output_mode == OUTPUT_IMAGE:
-        if use_replacement_canvas:
-            result_image = _compose_subject_on_background_canvas(
-                rgba_image,
-                subject_mask,
-                replacement_image,
-                subject_position,
-            )
-        else:
-            background_image = _fit_background_image(replacement_image, rgba_image.size)
-            result_image = Image.composite(rgba_image, background_image, subject_mask)
-    else:
-        raise ValueError(f"Unsupported output mode: {output_mode}")
-
-    background_pixels = int((mask_pixels < 128).sum())
-    return ProcessResult(image=result_image, removed_pixels=background_pixels)
+    foreground = _subject_layer_image(rgba_image, subject_mask)
+    result = composite_foreground(foreground, output_mode, replacement_color, replacement_image)
+    return ProcessResult(result, background_pixels, foreground)
 
 
 def subject_bounding_box(
@@ -230,12 +225,12 @@ def subject_layer_from_mask(
     image: Image.Image,
     subject_mask: Image.Image,
 ) -> tuple[Image.Image, tuple[int, int, int, int]]:
-    rgba_image = image.convert("RGBA")
-    normalized_mask = _normalize_subject_mask(subject_mask, rgba_image.size)
+    normalized_mask = _normalize_subject_mask(subject_mask, image.size)
     bounds = normalized_mask.getbbox()
     if bounds is None:
         raise ValueError("Subject mask does not contain any foreground pixels.")
-    return _subject_layer_image(rgba_image, normalized_mask).crop(bounds), bounds
+    cropped = image.crop(bounds).convert("RGBA")
+    return _subject_layer_image(cropped, normalized_mask.crop(bounds)), bounds
 
 
 def _subject_layer_image(
@@ -250,21 +245,16 @@ def _subject_layer_image(
     return Image.fromarray(pixels, mode="RGBA")
 
 
-def _compose_subject_on_background_canvas(
-    rgba_image: Image.Image,
-    subject_mask: Image.Image,
+def place_subject_on_background(
+    subject_layer: Image.Image,
     replacement_image: Image.Image | None,
     subject_position: tuple[int, int] | None,
-) -> Image.Image:
+    background_pixels: int,
+) -> ProcessResult:
     if replacement_image is None:
         raise ValueError("Choose a background image before using image output mode.")
 
-    background = replacement_image.convert("RGBA").copy()
-    subject_bounds = subject_bounding_box(subject_mask, rgba_image.size)
-    if subject_bounds is None:
-        raise ValueError("Subject mask does not contain any foreground pixels.")
-
-    subject_layer = _subject_layer_image(rgba_image, subject_mask).crop(subject_bounds)
+    background = replacement_image.convert("RGBA")
     if subject_position is None:
         left = (background.width - subject_layer.width) // 2
         top = (background.height - subject_layer.height) // 2
@@ -272,7 +262,7 @@ def _compose_subject_on_background_canvas(
         left, top = (int(value) for value in subject_position)
 
     _alpha_composite_clipped(background, subject_layer, left, top)
-    return background
+    return ProcessResult(background, background_pixels, subject_layer, (left, top))
 
 
 def _alpha_composite_clipped(
@@ -600,7 +590,7 @@ def _normalize_subject_mask(
     subject_mask: Image.Image,
     size: tuple[int, int],
 ) -> Image.Image:
-    mask = subject_mask.convert("L")
+    mask = subject_mask if subject_mask.mode == "L" else subject_mask.convert("L")
     if mask.size != size:
         mask = mask.resize(size, Image.Resampling.BILINEAR)
     return mask
@@ -1196,4 +1186,10 @@ def save_png(image: Image.Image, path: str | Path) -> None:
         output_path = output_path.with_suffix(".png")
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    image.save(output_path, format="PNG")
+    temp = NamedTemporaryFile(dir=output_path.parent, suffix=".png", delete=False)
+    try:
+        with temp:
+            image.save(temp, format="PNG")
+        os.replace(temp.name, output_path)
+    finally:
+        Path(temp.name).unlink(missing_ok=True)

@@ -46,18 +46,18 @@ from image_processor import (
     OUTPUT_TRANSPARENT,
     PURE_GREEN,
     ProcessResult,
+    composite_foreground,
     crop_and_resize_image,
-    crop_and_resize_mask,
     crop_image,
     detect_subject_mask,
     extract_subject_from_mask,
     is_supported_image,
     load_image,
     paint_subject_mask,
+    place_subject_on_background,
     remove_background,
     save_png,
     subject_bounding_box,
-    subject_layer_from_mask,
 )
 
 
@@ -2398,16 +2398,17 @@ class MainWindow(QMainWindow):
                 )
                 return
 
+            fill_color = self._subject_fill_color()
             self.apply_subject_selection(
                 output_mode=OUTPUT_SOLID,
-                replacement_color=self.background_color,
+                replacement_color=fill_color,
                 result_mode="Subject mask background",
                 applying_message=(
                     "Applying subject background...\n"
                     "Using the current subject background color."
                 ),
                 status_message=(
-                    f"Replacing background with {self._color_to_hex(self.background_color)}"
+                    f"Replacing background with {self._color_to_hex(fill_color)}"
                 ),
                 done_status="Subject background applied",
             )
@@ -2731,25 +2732,21 @@ class MainWindow(QMainWindow):
                 crop_box,
                 output_size,
             )
+            foreground = self._crop_photo_foreground(source_image, photo_image, crop_box)
         except Exception as exc:  # noqa: BLE001
             self._show_error("Could not crop ID photo", str(exc))
             return
 
-        self.photo_subject_mask = self._subject_mask_for_photo_crop(
-            crop_box,
-            output_size,
-        )
+        self.photo_subject_mask = foreground.getchannel("A") if foreground is not None else None
         removed_pixels = (
-            self.processed_result.removed_pixels
-            if self.processed_result is not None
-            else 0
+            photo_image.width * photo_image.height - self._foreground_pixels(self.photo_subject_mask)
+            if self.photo_subject_mask is not None else 0
         )
-        self.processed_result = ProcessResult(
-            image=photo_image,
-            removed_pixels=removed_pixels,
-        )
+        self.processed_result = ProcessResult(photo_image, removed_pixels, foreground)
         self.processed_result_source = "photo"
         self._set_processed_preview(photo_image, keep_photo_mask=True)
+        self._refresh_mode_controls()
+        self._refresh_subject_position_controls()
         self.result_meta_label.setText(
             f"Photo output: {output_size[0]} x {output_size[1]}px\n"
             f"Crop source: {crop_width} x {crop_height}px\n"
@@ -2770,7 +2767,7 @@ class MainWindow(QMainWindow):
             return
 
         photo_image = self.processed_result.image
-        photo_mask = self._current_photo_subject_mask()
+        foreground = self.processed_result.foreground
         self.process_button.setEnabled(False)
         self.subject_apply_button.setEnabled(False)
         self.export_button.setEnabled(False)
@@ -2784,29 +2781,16 @@ class MainWindow(QMainWindow):
 
         start = time.perf_counter()
         try:
-            if photo_mask is not None:
-                if self.output_mode == OUTPUT_IMAGE:
-                    result = extract_subject_from_mask(
-                        photo_image,
-                        photo_mask,
-                        output_mode=OUTPUT_IMAGE,
-                        replacement_image=self.replacement_image,
-                    )
-                    result_mode = "ID photo subject background image"
-                    output_text = self._output_parameter_text(OUTPUT_IMAGE)
-                else:
-                    result = extract_subject_from_mask(
-                        photo_image,
-                        photo_mask,
-                        output_mode=OUTPUT_SOLID,
-                        replacement_color=self.background_color,
-                    )
-                    result_mode = "ID photo subject background"
-                    output_text = self._output_parameter_text(
-                        OUTPUT_SOLID,
-                        self.background_color,
-                    )
-                next_photo_mask = photo_mask.copy()
+            if foreground is not None:
+                mode = OUTPUT_IMAGE if self.output_mode == OUTPUT_IMAGE else OUTPUT_SOLID
+                color = self._subject_fill_color()
+                composed = composite_foreground(foreground, mode, color, self.replacement_image)
+                result = ProcessResult(composed, self.processed_result.removed_pixels, foreground)
+                result_mode = (
+                    "ID photo subject background image" if mode == OUTPUT_IMAGE
+                    else "ID photo subject background"
+                )
+                output_text = self._output_parameter_text(mode, color)
             else:
                 result = remove_background(
                     photo_image,
@@ -2821,7 +2805,6 @@ class MainWindow(QMainWindow):
                 )
                 result_mode = f"ID photo {self.mode_combo.currentText()}"
                 output_text = self._output_parameter_text()
-                next_photo_mask = self._alpha_mask_from_image(result.image)
         except Exception as exc:  # noqa: BLE001
             if QApplication.overrideCursor() is not None:
                 QApplication.restoreOverrideCursor()
@@ -2838,9 +2821,11 @@ class MainWindow(QMainWindow):
         elapsed = time.perf_counter() - start
         self.processed_result = result
         self.processed_result_source = "photo"
-        self.photo_subject_mask = next_photo_mask
+        self.photo_subject_mask = (
+            result.foreground.getchannel("A") if result.foreground is not None else None
+        )
         self._set_processed_preview(result.image, keep_photo_mask=True)
-        if photo_mask is None and self.output_mode == OUTPUT_TRANSPARENT:
+        if foreground is None and self.output_mode == OUTPUT_TRANSPARENT:
             self._select_result_preview_background("dark")
 
         width, height = result.image.size
@@ -2867,51 +2852,30 @@ class MainWindow(QMainWindow):
         self.export_button.setEnabled(True)
         self._update_status(f"ID photo background applied in {elapsed:.2f}s")
 
-    def _subject_mask_for_photo_crop(
+    def _crop_photo_foreground(
         self,
-        crop_box: tuple[int, int, int, int],
-        output_size: tuple[int, int],
+        source: Image.Image,
+        photo: Image.Image,
+        box: tuple[int, int, int, int],
     ) -> Image.Image | None:
-        source_image = self._photo_crop_source_image()
-        if source_image is None:
-            return None
-
-        source_mask: Image.Image | None = None
-        if (
-            self.subject_mask is not None
-            and self.subject_mask.size == source_image.size
-        ):
-            source_mask = self.subject_mask
+        result = self.processed_result
+        if result is not None and result.foreground is not None:
+            layer = result.foreground
+            x, y = result.foreground_position
+        elif result is None and self.subject_mask is not None:
+            layer = extract_subject_from_mask(source, self.subject_mask).image
+            x, y = 0, 0
+        elif "A" in source.getbands() and source.getchannel("A").getextrema()[0] < 255:
+            return photo
         else:
-            source_mask = self._alpha_mask_from_image(source_image)
-
-        if source_mask is None:
             return None
 
-        try:
-            return crop_and_resize_mask(source_mask, crop_box, output_size)
-        except ValueError:
-            return None
-
-    def _current_photo_subject_mask(self) -> Image.Image | None:
-        if self.processed_result is None:
-            return None
-
-        image_size = self.processed_result.image.size
-        if (
-            self.photo_subject_mask is not None
-            and self.photo_subject_mask.size == image_size
-        ):
-            return self.photo_subject_mask.convert("L").copy()
-
-        return self._alpha_mask_from_image(self.processed_result.image)
-
-    @staticmethod
-    def _alpha_mask_from_image(image: Image.Image) -> Image.Image | None:
-        alpha = image.convert("RGBA").getchannel("A")
-        if alpha.getextrema()[0] >= 255:
-            return None
-        return alpha
+        if layer is source and (x, y) == (0, 0):
+            return photo
+        left, top, right, bottom = box
+        # Pillow pads the area outside the positioned foreground with transparency.
+        part = layer.crop((left - x, top - y, right - x, bottom - y))
+        return part.resize(photo.size, Image.Resampling.LANCZOS)
 
     def detect_subject(self) -> None:
         if self._is_subject_detection_running():
@@ -3109,11 +3073,11 @@ class MainWindow(QMainWindow):
     def choose_background_color(self) -> None:
         title = (
             "Choose Subject Background Color"
-            if self.subject_mask is not None
+            if self._has_background_subject()
             else "Choose Target Background Color"
         )
         color = self._choose_rgb_color(
-            current_color=self.background_color,
+            current_color=self._subject_fill_color() if self._has_background_subject() else self.background_color,
             title=title,
         )
         if color is None:
@@ -3121,7 +3085,7 @@ class MainWindow(QMainWindow):
 
         self.original_canvas.set_pick_enabled(False)
         self._apply_background_color_choice(color)
-        if self.subject_mask is not None:
+        if self._has_background_subject():
             self._update_status(
                 f"Selected subject background RGB{color}. Apply Background to update."
             )
@@ -3135,7 +3099,7 @@ class MainWindow(QMainWindow):
         red, green, blue, _alpha = self.original_image.getpixel((image_x, image_y))
         self.original_canvas.set_pick_enabled(False)
         self._apply_background_color_choice((red, green, blue))
-        if self.subject_mask is not None:
+        if self._has_background_subject():
             self._update_status(
                 "Picked subject background "
                 f"RGB({red}, {green}, {blue}). Apply Background to update."
@@ -3176,6 +3140,8 @@ class MainWindow(QMainWindow):
 
     def set_output_mode(self, _index: int | None = None) -> None:
         self.output_mode = self.output_mode_combo.currentData()
+        if self.output_mode != OUTPUT_IMAGE:
+            self._freeze_subject_background_preview()
         self._refresh_output_controls()
         self._refresh_mode_controls()
         self._invalidate_background_result(
@@ -3304,6 +3270,8 @@ class MainWindow(QMainWindow):
         return (color.red(), color.green(), color.blue())
 
     def _apply_background_color_choice(self, color: tuple[int, int, int]) -> None:
+        if self._has_background_subject() and self.output_mode == OUTPUT_SOLID:
+            self._set_replacement_color(color, invalidate_result=False)
         self._set_background_color(color, invalidate_result=True)
 
         if self._is_light_neutral_color(color):
@@ -3343,63 +3311,26 @@ class MainWindow(QMainWindow):
         self._set_preview_size_badge(self.processed_size_badge, image)
         self._reset_photo_crop_selection()
 
-    def _set_subject_background_preview(
-        self,
-        position: tuple[int, int],
-    ) -> None:
-        if (
-            self.original_image is None
-            or self.subject_mask is None
-            or self.replacement_image is None
-        ):
-            if self.processed_result is not None:
-                self._set_processed_preview(self.processed_result.image)
-            return
+    def _freeze_subject_background_preview(self) -> None:
+        if self.subject_background_result_mode is not None and self.processed_result is not None:
+            self._set_processed_preview(self.processed_result.image)
 
-        try:
-            subject_layer, _bounds = subject_layer_from_mask(
-                self.original_image,
-                self.subject_mask,
-            )
-        except ValueError:
-            if self.processed_result is not None:
-                self._set_processed_preview(self.processed_result.image)
+    def _set_subject_background_preview(self, position: tuple[int, int]) -> None:
+        result = self.processed_result
+        if result is None:
+            return
+        if result.foreground is None or self.replacement_image is None:
+            self._set_processed_preview(result.image)
             return
 
         self.photo_subject_mask = None
         self._reset_photo_crop_selection()
         self.processed_canvas.set_subject_position_overlay(
             self._pil_to_pixmap(self.replacement_image),
-            self._pil_to_pixmap(subject_layer),
+            self._pil_to_pixmap(result.foreground),
             position,
         )
         self._set_preview_size_badge(self.processed_size_badge, self.replacement_image)
-
-    def _compose_current_subject_background_result(self) -> ProcessResult | None:
-        if (
-            self.processed_result_source != "subject"
-            or self.original_image is None
-            or self.subject_mask is None
-            or self.replacement_image is None
-            or self.output_mode != OUTPUT_IMAGE
-        ):
-            return None
-
-        position = self._current_subject_background_position()
-        if position is None:
-            return None
-
-        try:
-            return extract_subject_from_mask(
-                self.original_image,
-                self.subject_mask,
-                output_mode=OUTPUT_IMAGE,
-                replacement_image=self.replacement_image,
-                subject_position=position,
-                use_replacement_canvas=True,
-            )
-        except ValueError:
-            return None
 
     def _update_subject_background_result_meta(self) -> None:
         if self.subject_mask is None:
@@ -3707,9 +3638,6 @@ class MainWindow(QMainWindow):
         )
 
     def _export_image(self) -> Image.Image | None:
-        live_subject_background = self._compose_current_subject_background_result()
-        if live_subject_background is not None:
-            return live_subject_background.image
         if self.processed_result is not None:
             return self.processed_result.image
         if self.crop_applied and self.original_image is not None:
@@ -3770,9 +3698,10 @@ class MainWindow(QMainWindow):
     ) -> None:
         self.replacement_color = color
         self._update_replacement_color_display()
+        self._update_color_display()
 
         if invalidate_result:
-            self._invalidate_result("Replacement color changed. Process the image again.")
+            self._invalidate_background_result("Replacement color changed. Process the image again.")
 
     def _set_replacement_image(
         self,
@@ -3780,6 +3709,7 @@ class MainWindow(QMainWindow):
         image: Image.Image | None,
         invalidate_result: bool,
     ) -> None:
+        self._freeze_subject_background_preview()
         self.replacement_image_path = path
         self.replacement_image = (
             image.convert("RGBA").copy() if image is not None else None
@@ -3797,18 +3727,23 @@ class MainWindow(QMainWindow):
         self._refresh_subject_position_controls()
         self._refresh_process_button()
 
-    def _invalidate_result(self, message: str) -> None:
-        if self.processed_result is not None:
-            self._discard_result(message)
-
     def _invalidate_background_result(self, message: str) -> None:
         if self.processed_result_source == "background":
             self._discard_result(message)
         self._refresh_process_button()
 
+    def _has_background_subject(self) -> bool:
+        if self.processed_result_source == "photo":
+            return self.photo_subject_mask is not None
+        return self.subject_mask is not None
+
+    def _subject_fill_color(self) -> tuple[int, int, int]:
+        return self.replacement_color if self.output_mode == OUTPUT_SOLID else self.background_color
+
     def _update_color_display(self) -> None:
-        red, green, blue = self.background_color
-        hex_color = self._color_to_hex(self.background_color)
+        color = self._subject_fill_color() if self._has_background_subject() else self.background_color
+        red, green, blue = color
+        hex_color = self._color_to_hex(color)
         self.color_value_label.setText(f"RGB({red}, {green}, {blue})\n{hex_color}")
         self.color_badge.setText(f"RGB({red}, {green}, {blue})")
         self.color_swatch.setStyleSheet(
@@ -3864,7 +3799,8 @@ class MainWindow(QMainWindow):
         self.tolerance_slider.setEnabled(color_mode)
         self.lightness_slider.setEnabled(not color_mode)
 
-        if self.subject_mask is not None:
+        self._update_color_display()
+        if self._has_background_subject():
             self.color_label.setText("Subject background")
             self.color_swatch.setToolTip(
                 "Click to choose the replacement color for the detected subject"
@@ -3965,12 +3901,13 @@ class MainWindow(QMainWindow):
         self.subject_background_position = clamped_position
         self.processed_canvas.set_subject_position(clamped_position)
         self._refresh_subject_position_controls()
-        if commit_result:
-            result = self._compose_current_subject_background_result()
-            if result is not None:
-                self.processed_result = result
-                self.processed_result_source = "subject"
-        if self.processed_result_source == "subject":
+        if commit_result and self.subject_background_result_mode is not None:
+            current = self.processed_result
+            if current is not None and current.foreground is not None:
+                self.processed_result = place_subject_on_background(
+                    current.foreground, self.replacement_image, clamped_position, current.removed_pixels
+                )
+        if self.subject_background_result_mode is not None:
             self._update_subject_background_result_meta()
         self._refresh_process_button()
         if commit_result:
