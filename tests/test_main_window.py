@@ -619,6 +619,76 @@ class MainWindowCropExportTests(unittest.TestCase):
         self.assertNotEqual(canvas._zoom_pan, initial_pan)
         self.assertFalse(canvas._zoom_pan_active)
 
+    def test_export_uses_the_last_applied_background(self) -> None:
+        image = Image.new("RGBA", (8, 8), "red")
+        mask = Image.new("L", image.size, 0)
+        mask.paste(255, (2, 2, 6, 6))
+        self.window.original_image = image
+        self.window.subject_mask = mask
+        self.window.apply_subject_selection()
+        transparent = self.window.processed_result.image
+        first = Image.new("RGBA", (16, 12), "blue")
+        self.window._set_replacement_image(Path("blue.png"), first, False)
+        self.window._select_output_mode(OUTPUT_IMAGE)
+        self.window.subject_position_x_input.setValue(1)
+        self.assertIs(self.window._export_image(), transparent)
+
+        self.window.process_current_image()
+        self.window.subject_position_x_input.setValue(3)
+        applied = self.window.processed_result.image
+        self.assertEqual(applied.getpixel((3, 4)), (255, 0, 0, 255))
+        self.assertIs(self.window._export_image(), applied)
+        self.window._set_replacement_image(Path("white.png"), Image.new("RGB", (24, 12), "white"), True)
+        self.assertIs(self.window._export_image(), applied)
+        self.window.process_current_image()
+        self.assertEqual(self.window._export_image().size, (24, 12))
+        self.assertEqual(self.window._export_image().getpixel((0, 0)), (255, 255, 255, 255))
+
+    def test_positioned_photo_can_be_recropped_and_recolored_without_edge_bleed(self) -> None:
+        self.window.original_image = Image.new("RGBA", (10, 10), (255, 0, 0, 128))
+        self.window.subject_mask = Image.new("L", (10, 10), 255)
+        self.window._set_replacement_image(Path("green.png"), Image.new("RGB", (40, 20), "lime"), False)
+        self.window._select_output_mode(OUTPUT_IMAGE)
+        self.window.process_current_image()
+        self.window.subject_position_x_input.setValue(26)
+        self.window.subject_position_y_input.setValue(5)
+        custom_index = self.window.photo_size_combo.findData("custom")
+        self.window.photo_size_combo.setCurrentIndex(custom_index)
+        self.window.photo_width_input.setValue(40)
+        self.window.photo_height_input.setValue(20)
+        self.window.processed_canvas.resize(480, 400)
+
+        for color, expected in [
+            ((0, 0, 255), (128, 0, 127, 255)),
+            ((255, 255, 255), (255, 127, 127, 255)),
+        ]:
+            self.window.toggle_photo_crop_selection()
+            self.window.processed_canvas.set_crop_box((0, 0, 40, 20), notify=True)
+            self.window.apply_photo_crop()
+            self.assertIsNotNone(self.window.photo_subject_mask)
+            with patch.object(self.window, "_choose_rgb_color", return_value=color):
+                self.window.choose_replacement_color()
+            self.assertEqual(self.window.processed_result_source, "photo")
+            self.window.process_current_image()
+            output = self.window._export_image()
+            self.assertEqual(output.size, (40, 20))
+            self.assertEqual(output.getpixel((2, 10)), (*color, 255))
+            self.assertEqual(output.getpixel((30, 10)), expected)
+
+    def test_changing_fill_color_preserves_a_crop_from_an_opaque_import(self) -> None:
+        image = Image.new("RGBA", (80, 120), (0, 255, 0, 255))
+        self.window.loaded_image = image
+        self.window.original_image = image
+        self.window.toggle_photo_crop_selection()
+        self.window.apply_photo_crop()
+        with patch.object(self.window, "_choose_rgb_color", return_value=(20, 30, 40)):
+            self.window.choose_replacement_color()
+        self.window.process_current_image()
+        result = self.window._export_image()
+        self.assertEqual(self.window.processed_result_source, "photo")
+        self.assertEqual(result.size, (295, 413))
+        self.assertEqual(result.getpixel((0, 0)), (20, 30, 40, 255))
+
     def test_custom_id_photo_crop_uses_custom_dimensions(self) -> None:
         image = Image.new("RGBA", (100, 100), (255, 255, 255, 255))
         self.window.processed_result = ProcessResult(image=image, removed_pixels=0)

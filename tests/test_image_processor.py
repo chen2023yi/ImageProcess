@@ -2,6 +2,9 @@ from __future__ import annotations
 
 import os
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 from PIL import Image, ImageDraw
 
@@ -14,10 +17,101 @@ from image_processor import (
     detect_subject_mask,
     extract_subject,
     extract_subject_from_mask,
+    load_image,
     paint_subject_mask,
     remove_background,
+    save_png,
     _refine_local_model_mask,
 )
+
+
+class ImageOutputTests(unittest.TestCase):
+    def test_exif_orientation_is_applied_once_before_crop_and_export(self) -> None:
+        with TemporaryDirectory() as folder:
+            for tag, transform in [(6, Image.Transpose.ROTATE_270), (2, Image.Transpose.FLIP_LEFT_RIGHT)]:
+                with self.subTest(orientation=tag):
+                    original = Image.new("RGB", (12, 8), "red")
+                    original.paste("blue", (0, 0, 4, 8))
+                    exif = original.getexif()
+                    exif[274] = tag
+                    path = Path(folder) / "phone.jpg"
+                    original.save(path, exif=exif)
+                    with Image.open(path) as raw:
+                        expected = raw.transpose(transform).convert("RGBA")
+                    image = load_image(path)
+                    self.assertEqual(image.size, expected.size)
+                    self.assertEqual(image.tobytes(), expected.tobytes())
+                    self.assertEqual(image.getexif().get(274, 1), 1)
+                    output = Path(folder) / "edited.png"
+                    save_png(image, output)
+                    reopened = load_image(output)
+                    self.assertEqual(reopened.size, expected.size)
+                    self.assertEqual(reopened.tobytes(), expected.tobytes())
+
+    def test_color_key_composites_existing_transparency(self) -> None:
+        image = Image.new("RGBA", (4, 1))
+        image.putdata([(0, 255, 0, 255), (17, 18, 19, 0), (255, 0, 0, 128), (3, 4, 5, 255)])
+        blue = (0, 0, 255, 255)
+        for mode in [OUTPUT_SOLID, OUTPUT_IMAGE]:
+            with self.subTest(mode=mode):
+                result = remove_background(
+                    image, output_mode=mode, replacement_color=blue[:3],
+                    replacement_image=Image.new("RGBA", image.size, blue),
+                )
+                self.assertEqual(result.removed_pixels, 1)
+                self.assertEqual([result.image.getpixel((x, 0)) for x in range(4)],
+                                 [blue, blue, (128, 0, 127, 255), (3, 4, 5, 255)])
+
+    def test_subject_mask_and_source_alpha_are_each_applied_once(self) -> None:
+        image = Image.new("RGBA", (3, 1))
+        image.putdata([(255, 0, 0, 0), (255, 0, 0, 128), (255, 0, 0, 255)])
+        mask = Image.new("L", image.size)
+        mask.putdata([255, 128, 0])
+        blue = (0, 0, 255, 255)
+        for mode in [OUTPUT_SOLID, OUTPUT_IMAGE]:
+            with self.subTest(mode=mode):
+                result = extract_subject_from_mask(
+                    image, mask, output_mode=mode, replacement_color=blue[:3],
+                    replacement_image=Image.new("RGBA", image.size, blue),
+                )
+                self.assertEqual([result.image.getpixel((x, 0)) for x in range(3)],
+                                 [blue, (64, 0, 191, 255), blue])
+
+    def test_translucent_replacement_keeps_its_alpha(self) -> None:
+        image = Image.new("RGBA", (1, 1), (255, 0, 0, 128))
+        background = Image.new("RGBA", image.size, (0, 0, 255, 96))
+        expected = Image.alpha_composite(background, image)
+        mask = Image.new("L", image.size, 255)
+        result = extract_subject_from_mask(image, mask, output_mode=OUTPUT_IMAGE,
+                                           replacement_image=background)
+        self.assertEqual(result.image.tobytes(), expected.tobytes())
+        self.assertEqual(background.getpixel((0, 0)), (0, 0, 255, 96))
+
+    def test_color_distance_is_inclusive_and_does_not_overflow(self) -> None:
+        image = Image.new("RGB", (3, 1))
+        image.putdata([(3, 4, 0), (4, 4, 0), (255, 255, 255)])
+        for tolerance, count in [(4, 0), (5, 1), (6, 2), (441, 2), (442, 3)]:
+            with self.subTest(tolerance=tolerance):
+                result = remove_background(image, background_color=(0, 0, 0), tolerance=tolerance)
+                self.assertEqual(result.removed_pixels, count)
+
+    def test_failed_png_encoding_preserves_existing_file(self) -> None:
+        def fail_mid_write(_image, destination, **_options):
+            if hasattr(destination, "write"):
+                destination.write(b"partial")
+            else:
+                Path(destination).write_bytes(b"partial")
+            raise OSError("disk full")
+
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "edited.png"
+            Image.new("RGB", (1, 1), "blue").save(path)
+            original_bytes = path.read_bytes()
+            with patch.object(Image.Image, "save", fail_mid_write):
+                with self.assertRaisesRegex(OSError, "disk full"):
+                    save_png(Image.new("RGB", (1, 1), "red"), path)
+            self.assertEqual(path.read_bytes(), original_bytes)
+            self.assertEqual(list(Path(folder).iterdir()), [path])
 
 
 class CropImageTests(unittest.TestCase):
